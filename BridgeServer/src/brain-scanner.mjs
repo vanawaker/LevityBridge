@@ -724,8 +724,9 @@ export class BrainScanner {
           let ann = this.annotationsCache.get(fPath);
           if (!ann || ann.cacheKey !== annCacheKey) {
             const txt = readFileSync(fPath, 'utf-8');
-            const pinned = /\bpinned:\s*true\b/.test(txt);
-            const archived = /\barchived:\s*true\b/.test(txt);
+            const unquoted = txt.replace(/"(?:\\.|[^"\\])*"/g, '""');
+            const pinned = /\bpinned:\s*true\b/.test(unquoted);
+            const archived = /\barchived:\s*true\b/.test(unquoted);
             const title = parsePbtxtTitle(txt);
             const viewMatch = /last_user_view_time:\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?\s*\}/.exec(txt);
             const lastUserViewMs = viewMatch

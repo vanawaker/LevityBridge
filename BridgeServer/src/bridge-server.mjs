@@ -19,6 +19,7 @@ import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
 import { MODEL_FAMILIES } from './model-catalog.mjs';
 import { generateQrSvg } from './qr-svg.mjs';
 import { QuotaMonitor } from './quota-monitor.mjs';
+import { TranscriptSearchIndex } from './transcript-search.mjs';
 import {
   canonicalWorkspacePath, findWorkspaceDirectory, listWorkspaceDirectories, localWorkspacePath,
   matchingDesktopProjects, openWorkspaceDirectory, resolveWorkspaceDirectory, WorkspaceError,
@@ -214,6 +215,7 @@ export class BridgeServer {
     this.host = host;
     this.metaStore = metaStore;
     this.brainScanner = brainScanner;
+    this.searchIndex = new TranscriptSearchIndex(brainScanner);
     this.agentController = agentController;
     if (this.agentController && !this.agentController.brainDirsProvider && this.brainScanner) {
       this.agentController.brainDirsProvider = () => this.brainScanner.discoverAppDataDirs();
@@ -253,7 +255,7 @@ export class BridgeServer {
     return {
       version: updateInfo.currentVersion,
       protocolVersion: 2,
-      capabilities: ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser'],
+      capabilities: ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search'],
       instanceId: this.instanceId,
       updateInfo,
     };
@@ -518,10 +520,23 @@ export class BridgeServer {
     }
   }
 
-  #stripPrivateDetail(detail, { limit = 30, supportsInlineImages = false } = {}) {
+  #stripPrivateDetail(detail, { limit = 30, supportsInlineImages = false, includeItemId = '', includeStep = null } = {}) {
     const { convDir, detectedModelId, hasPendingBackgroundTasks, notFullyIdle, items = [], ...rest } = detail;
     const totalItemCount = items.length;
-    const sliced = limit && limit > 0 && totalItemCount > limit ? items.slice(-limit) : items;
+    let sliceStart = limit && limit > 0 && totalItemCount > limit ? totalItemCount - limit : 0;
+    if (sliceStart > 0 && (includeItemId || Number.isFinite(includeStep))) {
+      let targetIdx = -1;
+      if (includeItemId) {
+        targetIdx = items.findIndex((it) => it && it.id === includeItemId);
+      }
+      if (targetIdx === -1 && Number.isFinite(includeStep)) {
+        targetIdx = items.findIndex((it) => it && typeof it.stepIndex === 'number' && it.stepIndex >= includeStep);
+      }
+      if (targetIdx !== -1) {
+        sliceStart = Math.min(sliceStart, Math.max(0, targetIdx - 8));
+      }
+    }
+    const sliced = sliceStart > 0 ? items.slice(sliceStart) : items;
     const len = sliced.length;
     const compactItems = sliced.map((it, idx) => {
       const isRecent = idx >= len - 6;
@@ -852,7 +867,8 @@ export class BridgeServer {
               const isWaitingOnBackgroundWork =
                 !isErrorStop &&
                 Boolean(detail?.hasPendingBackgroundTasks);
-              if (detail && !detail.isSubagent && !detail.pendingInteraction && !isWaitingOnBackgroundWork) {
+              const isSilentArchivedStop = !isErrorStop && Boolean(detail?.archived);
+              if (detail && !detail.isSubagent && !detail.pendingInteraction && !isWaitingOnBackgroundWork && !isSilentArchivedStop) {
                 const lastAssistant = [...detail.items].reverse().find((it) => it.role === 'assistant' && it.content);
                 const { displayContent, leakedTail } = sanitizeAssistantLeakedTail(lastAssistant?.content ?? '');
                 let bodyText = isErrorStop ? '会话执行过程中遇到错误' : '本轮任务已完成';
@@ -941,7 +957,7 @@ export class BridgeServer {
         const quota = await this.quotaMonitor.getSnapshot();
         this.#sendJson(res, 200, {
           server: this.getPublicStatus(),
-          capabilities: { workspaceBrowser: true },
+          capabilities: { workspaceBrowser: true, messageSearch: true },
           workspaces: scan.workspaces,
           archivedConversations: scan.archivedConversations || [],
           knownProjects: scan.knownProjects,
@@ -1106,7 +1122,37 @@ export class BridgeServer {
         return;
       }
 
-      // Conversation detail: GET /api/v1/conversations/:id?limit=30
+      // Full-text chat history search: GET /api/v1/search?q=...&scope=all|active|archived&conversationId=...
+      if (req.method === 'GET' && pathname === '/api/v1/search') {
+        const query = parsedUrl.searchParams.get('q') || '';
+        const convId = parsedUrl.searchParams.get('conversationId') || '';
+        const limitParam = parsedUrl.searchParams.get('limit');
+        if (convId) {
+          const payload = await this.searchIndex.searchConversation({
+            conversationId: convId,
+            query,
+            limit: limitParam ? Number(limitParam) : 100,
+          });
+          if (payload.error) {
+            this.#sendJson(res, payload.statusCode || 400, { error: payload.error }, req);
+          } else {
+            this.#sendJson(res, 200, payload, req);
+          }
+          return;
+        }
+        const scope = parsedUrl.searchParams.get('scope') || 'all';
+        const hitsPerConvParam = parsedUrl.searchParams.get('hitsPerConversation');
+        const payload = await this.searchIndex.searchAll({
+          query,
+          scope,
+          limit: limitParam ? Number(limitParam) : 40,
+          hitsPerConversation: hitsPerConvParam ? Number(hitsPerConvParam) : 3,
+        });
+        this.#sendJson(res, 200, payload, req);
+        return;
+      }
+
+      // Conversation detail: GET /api/v1/conversations/:id?limit=30&includeItemId=...&includeStep=...
       const convDetailMatch = /^\/api\/v1\/conversations\/([0-9a-zA-Z_-]{6,64})$/.exec(pathname);
       if (req.method === 'GET' && convDetailMatch) {
         const convId = convDetailMatch[1];
@@ -1120,6 +1166,10 @@ export class BridgeServer {
             limit = Math.min(500, Math.floor(parsedLimit));
           }
         }
+        const includeItemId = String(parsedUrl.searchParams.get('includeItemId') || '').trim();
+        const rawIncludeStep = parsedUrl.searchParams.get('includeStep');
+        const parsedIncludeStep = rawIncludeStep !== null && rawIncludeStep !== '' ? Number(rawIncludeStep) : NaN;
+        const includeStep = Number.isFinite(parsedIncludeStep) ? Math.floor(parsedIncludeStep) : null;
         const detail = await this.brainScanner.getConversationDetail(convId);
         if (!detail) {
           this.#sendJson(res, 404, { error: '未找到该会话' }, req);
@@ -1128,7 +1178,7 @@ export class BridgeServer {
         const supportsInlineImages = this.#clientSupportsInlineImages(req, parsedUrl);
         const quota = await this.quotaMonitor.getSnapshot();
         this.#sendJson(res, 200, {
-          detail: this.#stripPrivateDetail(detail, { limit, supportsInlineImages }),
+          detail: this.#stripPrivateDetail(detail, { limit, supportsInlineImages, includeItemId, includeStep }),
           quota,
           currentSeq: this.seq,
         }, req);
