@@ -8,10 +8,14 @@ const defaultFeed = 'https://api.github.com/repos/vanawaker/LevityBridge/release
 const coreFiles = [
   'sidecar-entry.mjs', 'bridge-server.mjs', 'brain-scanner.mjs', 'agent-controller.mjs',
   'bridge-updater.mjs', 'apns-pusher.mjs', 'meta-store.mjs', 'inline-attachments.mjs',
+  'conversation-service.mjs', 'transcript-search.mjs', 'quota-monitor.mjs', 'model-catalog.mjs',
+  'workspace-paths.mjs',
 ];
 const importableModules = [
   'bridge-server.mjs', 'brain-scanner.mjs', 'agent-controller.mjs', 'bridge-updater.mjs',
   'apns-pusher.mjs', 'meta-store.mjs', 'inline-attachments.mjs',
+  'conversation-service.mjs', 'transcript-search.mjs', 'quota-monitor.mjs', 'model-catalog.mjs',
+  'workspace-paths.mjs',
 ];
 
 const semver = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/i;

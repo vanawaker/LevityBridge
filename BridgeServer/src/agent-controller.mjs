@@ -267,27 +267,12 @@ export class AgentController {
   async switchConversationModel(conversationId, targetModelId) {
     const info = lookupModelInfo(targetModelId);
     if (!info) throw new Error('无效的模型标识');
-    if (!this.isAvailable()) {
-      throw new Error(`未找到可执行的官方 agentapi: ${this.agentApiPath}`);
-    }
-    const payload = `[AntigravityZ_MODEL_SWITCH model=${info.id}]\n用户请求将当前会话模型切换为 ${info.displayName} (${info.id})。\n请立即调用 \`swarm\` 工具 (\`{"action":"model","model":"${info.id}"}\`，不要传 \`name\`) 将本会话切换到 ${info.displayName}，切换完成后简短确认一句即可。`;
-    const args = [
-      'send-message',
-      '--title=AntigravityZ · Model Switch',
-      conversationId,
-      payload,
-    ];
-    const { stdout, stderr } = await this.execFn(this.agentApiPath, args, {
-      timeout: 12_000,
-      maxBuffer: 1024 * 1024,
-    });
-    return {
-      ok: true,
-      conversationId,
-      model: info.id,
-      displayName: info.displayName,
-      rawOutput: (stdout || stderr || '').trim(),
-    };
+    const err = new Error(
+      `Antigravity 桌面端暂未向插件开放运行中切换模型接口（已限制普通会话调用 swarm 工具），请在桌面端模型菜单切换到 ${info.displayName}，或新建会话时直接选择该模型。`
+    );
+    err.statusCode = 501;
+    err.code = 'MODEL_SWITCH_UNSUPPORTED';
+    throw err;
   }
 
   #snapshotBrainIds() {

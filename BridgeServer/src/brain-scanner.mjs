@@ -79,7 +79,9 @@ function extractSettingsChanges(raw) {
   let m;
   while ((m = re.exec(raw)) !== null) {
     const block = m[1];
-    const modelMatch = /setting\s+`Model Selection`\s+from\s+[\s\S]*?\s+to\s+([^.\n]+)\./i.exec(block);
+    // Preserve decimal model versions (e.g. `Claude Opus 5.5 (High)`, `Gemini 3.8 Flash (High)`)
+    // by stopping only at a sentence terminator (`\. ` / `\.\n` / end-of-line) instead of the first dot.
+    const modelMatch = /setting\s+`Model Selection`\s+from\s+[\s\S]*?\s+to\s+([^\n]+?)\.(?=\s|$)/i.exec(block);
     if (modelMatch && modelMatch[1]) {
       modelName = modelMatch[1].trim();
     }
@@ -399,9 +401,68 @@ export function parseAskQuestionArgs(args) {
   };
 }
 
+const VALID_STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed']);
+
+export function parseUpdateStepsArgs(args) {
+  if (!args || typeof args !== 'object') return null;
+  let rawSteps = args.steps;
+  if (typeof rawSteps === 'string') {
+    try {
+      rawSteps = JSON.parse(rawSteps);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) return null;
+  const normalized = [];
+  for (const entry of rawSteps) {
+    if (!entry || typeof entry !== 'object') continue;
+    const title = String(entry.title ?? '').replace(/\s+/g, ' ').trim();
+    if (!title) continue;
+    const rawStatus = String(entry.status ?? 'pending').trim().toLowerCase();
+    const status = VALID_STEP_STATUSES.has(rawStatus) ? rawStatus : 'pending';
+    normalized.push({ title: title.slice(0, 120), status });
+    if (normalized.length >= 20) break;
+  }
+  return normalized.length > 0 ? normalized : null;
+}
+
+export function parseUpdateFocusArgs(args) {
+  if (!args || typeof args !== 'object') return null;
+  const raw = typeof args.focus === 'string' ? args.focus : '';
+  const clean = raw.replace(/^"|"$/g, '').replace(/\s+/g, ' ').trim();
+  return clean ? clean.slice(0, 140) : null;
+}
+
+export function formatTaskStepsSummary(steps) {
+  if (!Array.isArray(steps) || steps.length === 0) return '';
+  const total = steps.length;
+  const doneCount = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+  const active = steps.find((s) => s.status === 'in_progress');
+  const failed = steps.find((s) => s.status === 'failed');
+  if (active) {
+    return `${doneCount}/${total} · ${active.title}`;
+  }
+  if (failed) {
+    return `${doneCount}/${total} · 失败：${failed.title}`;
+  }
+  if (doneCount === total) {
+    return `已完成 ${doneCount}/${total} 步`;
+  }
+  return `任务清单 ${doneCount}/${total}`;
+}
+
 function summarizeToolArgs(name, args) {
   if (!args || typeof args !== 'object') return '';
   const clean = (v) => String(v ?? '').replace(/^"|"$/g, '');
+  if (name === 'update_focus') {
+    const focus = parseUpdateFocusArgs(args);
+    return focus || '更新状态';
+  }
+  if (name === 'update_steps') {
+    const steps = parseUpdateStepsArgs(args);
+    return steps ? formatTaskStepsSummary(steps) : '更新任务清单';
+  }
   if (args.toolSummary) return clean(args.toolSummary);
   if (args.Path) return basename(clean(args.Path)) || clean(args.Path);
   if (args.CommandLine) return clean(args.CommandLine).slice(0, 80);
@@ -416,8 +477,15 @@ function summarizeToolArgs(name, args) {
     const mod = args.model ? ` → ${clean(args.model)}` : '';
     return `swarm ${act}${mod}`;
   }
-  const firstVal = Object.values(args)[0];
-  return firstVal ? clean(firstVal).slice(0, 60) : name;
+  for (const val of Object.values(args)) {
+    if (typeof val === 'string' && val.trim()) {
+      return clean(val).slice(0, 60);
+    }
+    if (typeof val === 'number' || typeof val === 'boolean') {
+      return String(val);
+    }
+  }
+  return name;
 }
 
 function humanizeToolActivity(name, args) {
@@ -425,6 +493,19 @@ function humanizeToolActivity(name, args) {
   const fileBase = args?.Path ? basename(clean(args.Path)) : '';
   const summary = args?.toolSummary ? clean(args.toolSummary) : '';
   switch (name) {
+    case 'update_focus': {
+      const focus = parseUpdateFocusArgs(args);
+      return focus || '思考中…';
+    }
+    case 'update_steps': {
+      const steps = parseUpdateStepsArgs(args);
+      if (steps) {
+        const active = steps.find((s) => s.status === 'in_progress');
+        if (active) return active.title;
+        return formatTaskStepsSummary(steps);
+      }
+      return '更新任务进度…';
+    }
     case 'read_file':
     case 'view_file':
       return fileBase ? `正在读文件 · ${fileBase}` : '正在读文件…';
@@ -438,14 +519,14 @@ function humanizeToolActivity(name, args) {
     case 'invoke_subagent':
       return args?.Role ? `正在调度子代理 · ${clean(args.Role)}` : '正在调度子代理…';
     case 'swarm':
-      return '正在切换模型或编排代理…';
+      return '正在编排多代理…';
     case 'schedule':
       return '正在设置定时任务…';
     case 'ask_question':
       return '等待你的确认…';
     default: {
       const s = summarizeToolArgs(name || 'tool', args);
-      return s ? `正在执行 · ${s}` : '思考中…';
+      return s && s !== name ? `正在执行 · ${s}` : '思考中…';
     }
   }
 }
@@ -585,7 +666,98 @@ export class BrainScanner {
     this.subagentsByParent = new Map();
     this.annotationsCache = new Map();
     this.liveHooks = new Map();
-    this.inFlightTools = new Map(); // convId -> { id, name, summary, bypassSandbox, commandLine, askQuestion, startedAt }
+    this.liveProgress = new Map(); // convId -> { focus, steps, updatedAt, stepIdx }
+    this.latestTaskStepsByConv = new Map(); // convId -> TaskStepItem[]
+    this.confirmedOverrides = new Map(); // convId -> { title?, pinned?, archived?, setAtMs }
+    this.inFlightTools = new Map(); // convId -> { id, name, summary, bypassSandbox, commandLine, askQuestion, startedAt, progressRollback }
+    this.modelCatalogProvider = null;
+  }
+
+  getCachedTaskSteps(convId) {
+    return this.latestTaskStepsByConv.get(convId) || [];
+  }
+
+  recordConfirmedAnnotationOverride(convId, patch = {}) {
+    if (!convId) return;
+    const prev = this.confirmedOverrides.get(convId) || {};
+    this.confirmedOverrides.set(convId, {
+      ...prev,
+      ...patch,
+      setAtMs: Date.now(),
+    });
+    this.summariesDbCache.clear();
+  }
+
+  markConversationDeleted(convId) {
+    if (!convId) return;
+    this.confirmedOverrides.delete(convId);
+    this.liveHooks.delete(convId);
+    this.liveProgress.delete(convId);
+    this.latestTaskStepsByConv.delete(convId);
+    this.inFlightTools.delete(convId);
+    this.metadataCache.delete(convId);
+    this.summariesDbCache.clear();
+    if (this.metaStore?.markConversationDeleted) {
+      this.metaStore.markConversationDeleted(convId);
+    }
+  }
+
+  isConversationDeletedOrKilled(convId) {
+    if (!convId || !SAFE_CONV_RE.test(convId)) return true;
+    if (this.metaStore?.isConversationDeleted?.(convId)) return true;
+    for (const appData of this.discoverAppDataDirs()) {
+      const dbEntry = this.readDesktopSummariesIndex(appData).get(convId);
+      if (dbEntry?.killed) return true;
+    }
+    return false;
+  }
+
+  #applyConfirmedOverride(convId, dbEntry) {
+    const ov = this.confirmedOverrides.get(convId);
+    if (!ov) return dbEntry;
+    const age = Date.now() - (ov.setAtMs || 0);
+    if (age > 45_000) {
+      this.confirmedOverrides.delete(convId);
+      return dbEntry;
+    }
+    // Check if authoritative DB / annotations already converged
+    const base = dbEntry ? { ...dbEntry } : {
+      title: '',
+      workspaceUri: '',
+      projectId: '',
+      status: '',
+      parentConversationId: '',
+      nestingDepth: 0,
+      notFullyIdle: false,
+      killed: false,
+      archived: false,
+      modifiedMs: ov.setAtMs,
+      pinned: false,
+      lastUserViewMs: 0,
+    };
+    let stillPending = false;
+    if (typeof ov.title === 'string') {
+      if (base.title !== ov.title) {
+        base.title = ov.title;
+        stillPending = true;
+      }
+    }
+    if (typeof ov.pinned === 'boolean') {
+      if (Boolean(base.pinned) !== ov.pinned) {
+        base.pinned = ov.pinned;
+        stillPending = true;
+      }
+    }
+    if (typeof ov.archived === 'boolean') {
+      if (Boolean(base.archived) !== ov.archived) {
+        base.archived = ov.archived;
+        stillPending = true;
+      }
+    }
+    if (!stillPending) {
+      this.confirmedOverrides.delete(convId);
+    }
+    return base;
   }
 
   readDesktopProjects() {
@@ -782,15 +954,20 @@ export class BrainScanner {
     let detail = prev.detail || '';
     let stoppedAt = prev.stoppedAt || 0;
     let continuationActive = false;
+    const prevProg = this.liveProgress.get(convId) || { focus: null, steps: null, updatedAt: 0, stepIdx: -1 };
+    let nextProg = prevProg;
     if (hookName === 'SessionStart') {
       this.inFlightTools.delete(convId);
+      this.liveProgress.delete(convId);
+      nextProg = { focus: null, steps: null, updatedAt: Date.now(), stepIdx: -1 };
       activity = 'thinking';
       detail = '思考中…';
       stoppedAt = 0;
     } else if (hookName === 'PreInvocation') {
+      // PreInvocation can fire before each model step inside a multi-step turn; keep active checklist/focus intact.
       this.inFlightTools.delete(convId);
       activity = 'thinking';
-      detail = '思考中…';
+      detail = prevProg.focus || '思考中…';
       stoppedAt = 0;
     } else if (hookName === 'PreToolUse') {
       const args = toolCall?.args || toolCall?.arguments || payload?.toolInput || payload?.tool_input || {};
@@ -799,6 +976,32 @@ export class BrainScanner {
       const summary = summarizeToolArgs(toolName || 'tool', args);
       const askQuestion = toolName === 'ask_question' ? parseAskQuestionArgs(args) : null;
       const hookStepIdx = typeof payload.stepIdx === 'number' ? payload.stepIdx : null;
+      let progressRollback = null;
+      if (toolName === 'update_focus') {
+        const parsedFocus = parseUpdateFocusArgs(args);
+        if (parsedFocus) {
+          progressRollback = { ...prevProg };
+          nextProg = {
+            ...prevProg,
+            focus: parsedFocus,
+            updatedAt: Date.now(),
+            stepIdx: hookStepIdx ?? prevProg.stepIdx,
+          };
+          this.liveProgress.set(convId, nextProg);
+        }
+      } else if (toolName === 'update_steps') {
+        const parsedSteps = parseUpdateStepsArgs(args);
+        if (parsedSteps) {
+          progressRollback = { ...prevProg };
+          nextProg = {
+            ...prevProg,
+            steps: parsedSteps,
+            updatedAt: Date.now(),
+            stepIdx: hookStepIdx ?? prevProg.stepIdx,
+          };
+          this.liveProgress.set(convId, nextProg);
+        }
+      }
       this.inFlightTools.set(convId, {
         id: toolCall?.id || `pre-${Date.now()}`,
         stepIdx: hookStepIdx,
@@ -807,20 +1010,42 @@ export class BrainScanner {
         bypassSandbox: bypass,
         commandLine: clean(args.CommandLine),
         askQuestion,
+        progressRollback,
         startedAt: Date.now(),
       });
       activity = askQuestion ? 'waiting' : 'working';
-      detail = askQuestion ? '等待你的确认…' : humanizeToolActivity(toolName || 'tool', args);
+      detail = askQuestion
+        ? '等待你的确认…'
+        : (toolName === 'update_focus' || toolName === 'update_steps'
+          ? humanizeToolActivity(toolName, args)
+          : (prevProg.focus || humanizeToolActivity(toolName || 'tool', args)));
       stoppedAt = 0;
     } else if (hookName === 'PostToolUse') {
+      const prevInFlight = this.inFlightTools.get(convId);
+      const toolFailed = Boolean(
+        payload?.error ||
+        payload?.toolError ||
+        payload?.isError ||
+        payload?.toolResult?.isError ||
+        payload?.toolResponse?.isError ||
+        payload?.toolCall?.error
+      );
+      if (toolFailed && prevInFlight?.progressRollback) {
+        nextProg = prevInFlight.progressRollback;
+        if (nextProg.focus || (Array.isArray(nextProg.steps) && nextProg.steps.length > 0)) {
+          this.liveProgress.set(convId, nextProg);
+        } else {
+          this.liveProgress.delete(convId);
+        }
+      }
       this.inFlightTools.delete(convId);
       activity = 'thinking';
-      detail = '思考中…';
+      detail = nextProg.focus || '思考中…';
       stoppedAt = 0;
     } else if (hookName === 'PostInvocation') {
       this.inFlightTools.delete(convId);
       activity = 'working';
-      detail = '正在回复…';
+      detail = nextProg.focus || '正在回复…';
       stoppedAt = 0;
     } else if (hookName === 'Stop') {
       this.inFlightTools.delete(convId);
@@ -828,19 +1053,39 @@ export class BrainScanner {
       detail = '';
       stoppedAt = Date.now();
       continuationActive = Boolean(payload?.continuationActive);
+      if (!continuationActive) {
+        // Expire live override on turn Stop so the next turn starts cleanly from authoritative transcript state.
+        nextProg = { focus: null, steps: null, updatedAt: 0, stepIdx: -1 };
+        this.liveProgress.delete(convId);
+      }
     }
 
+    const incomingModel = typeof payload.modelName === 'string' && payload.modelName.trim() ? payload.modelName.trim() : null;
+    const nowHookMs = Date.now();
+    // Only treat hook modelName as an explicit switch when it transitions from a previously observed hook modelName.
+    // An initial hook event (prev.modelName absent) must NEVER override authoritative PLANNER_RESPONSE.model from transcript.
+    const modelActuallyChanged = Boolean(incomingModel && prev.modelName && incomingModel !== prev.modelName);
+    const isProgressOnlyTick =
+      (hookName === 'PreToolUse' || hookName === 'PostToolUse') &&
+      (toolName === 'update_focus' || toolName === 'update_steps') &&
+      prev.activity &&
+      prev.activity !== 'idle';
     const entry = {
       conversationId: convId,
       hookEventName: hookName,
       activity,
       detail,
+      activeFocus: nextProg.focus || null,
+      taskSteps: Array.isArray(nextProg.steps) ? nextProg.steps : null,
       toolName,
       workspacePaths,
-      modelName: payload.modelName || prev.modelName || null,
+      modelName: incomingModel || prev.modelName || null,
+      modelChangedAt: modelActuallyChanged ? nowHookMs : (prev.modelChangedAt || 0),
+      modelUpdatedAt: incomingModel ? nowHookMs : (prev.modelUpdatedAt || 0),
       stoppedAt,
       continuationActive,
-      updatedAt: Date.now(),
+      turnUpdatedAt: isProgressOnlyTick ? (prev.turnUpdatedAt || prev.updatedAt || nowHookMs) : nowHookMs,
+      updatedAt: nowHookMs,
     };
     this.liveHooks.set(convId, entry);
 
@@ -933,7 +1178,11 @@ export class BrainScanner {
       lastStepType: null,
       inferredWorkspace: null,
       detectedModelRaw: null,
+      detectedModelMs: 0,
       detectedMode: null,
+      activeFocus: null,
+      taskSteps: [],
+      lastProgressUpdatedMs: 0,
       unansweredQuestion: null,
       spawnedSubagents: [],
       hasPendingBackgroundTasks: false,
@@ -974,7 +1223,11 @@ export class BrainScanner {
     let lastStepIndex = null;
     let lastStepType = null;
     let detectedModelRaw = null;
+    let detectedModelMs = 0;
     let detectedMode = null;
+    let activeFocus = null;
+    let taskSteps = [];
+    let lastProgressUpdatedMs = 0;
     let unansweredQuestion = null;
     let pendingToolBatch = null;
     const workspaceScores = new Map();
@@ -1021,12 +1274,16 @@ export class BrainScanner {
         }
         pendingToolBatch = null;
         unansweredQuestion = null;
+        activeFocus = null;
+        taskSteps = [];
         turnPendingTasks.clear();
         turnPendingSubagents.clear();
         const rawContent = step.content || '';
         const settings = extractSettingsChanges(rawContent);
         if (settings.modelName) {
           detectedModelRaw = settings.modelName;
+          const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+          if (stepMs > detectedModelMs) detectedModelMs = stepMs;
         }
         const desktopAtts = extractDesktopAttachments(step);
         const text = stripUserWrapper(rawContent);
@@ -1071,6 +1328,8 @@ export class BrainScanner {
           }
           pendingToolBatch = null;
           unansweredQuestion = null;
+          activeFocus = null;
+          taskSteps = [];
           turnPendingTasks.clear();
           turnPendingSubagents.clear();
           if (mobile.mode) detectedMode = mobile.mode;
@@ -1119,6 +1378,11 @@ export class BrainScanner {
           }
         }
       } else if (step.type === 'PLANNER_RESPONSE') {
+        if (typeof step.model === 'string' && step.model.trim()) {
+          detectedModelRaw = step.model.trim();
+          const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+          if (stepMs > detectedModelMs) detectedModelMs = stepMs;
+        }
         const rawToolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
         const cleanVal = (v) => String(v ?? '').replace(/^"|"$/g, '').trim();
         const batchMeta = [];
@@ -1127,7 +1391,9 @@ export class BrainScanner {
           const tName = tc?.name || 'tool';
           const rawDaemon = args.IsDaemon;
           const isDaemon = rawDaemon === true || cleanVal(rawDaemon).toLowerCase() === 'true';
-          batchMeta.push({ isDaemon });
+          const parsedFocus = tName === 'update_focus' ? parseUpdateFocusArgs(args) : null;
+          const parsedSteps = tName === 'update_steps' ? parseUpdateStepsArgs(args) : null;
+          batchMeta.push({ isDaemon, parsedFocus, parsedSteps });
           const cleanPath = cleanVal(args.Path);
           const weight = (tName === 'write_file' || tName === 'edit_file') ? 5 : (tName === 'run_command' ? 3 : 1);
           scoreTextForProjects(cleanPath, weight);
@@ -1148,13 +1414,6 @@ export class BrainScanner {
             }
           }
 
-          if (tName === 'swarm' && cleanVal(args.action) === 'model') {
-            const targetName = cleanVal(args.name);
-            const targetModel = cleanVal(args.model);
-            if (targetModel && (!targetName || targetName === 'coordinator')) {
-              detectedModelRaw = targetModel;
-            }
-          }
           if (tName === 'ask_question') {
             const parsedQ = parseAskQuestionArgs(args);
             if (parsedQ) {
@@ -1216,6 +1475,9 @@ export class BrainScanner {
         }
 
         const isTurnFinal = mappedTools.length === 0 && (Boolean(content) || assistantAtts.length > 0);
+        if (isTurnFinal) {
+          activeFocus = null;
+        }
         const assistantItem = {
           id: `step-${stepIdx}`,
           stepIndex: stepIdx,
@@ -1251,6 +1513,17 @@ export class BrainScanner {
           if (targetTool) {
             targetTool.outputPreview = out.slice(0, 600);
             targetTool.status = step.status === 'ERROR' ? 'error' : 'done';
+            if (step.status !== 'ERROR') {
+              const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+              if (targetMeta.parsedFocus) {
+                activeFocus = targetMeta.parsedFocus;
+                if (stepMs > lastProgressUpdatedMs) lastProgressUpdatedMs = stepMs;
+              }
+              if (targetMeta.parsedSteps) {
+                taskSteps = targetMeta.parsedSteps;
+                if (stepMs > lastProgressUpdatedMs) lastProgressUpdatedMs = stepMs;
+              }
+            }
             if (targetTool.name === 'ask_question' && step.status === 'DONE') {
               unansweredQuestion = null;
             }
@@ -1281,6 +1554,7 @@ export class BrainScanner {
           }
         }
       } else if (step.type === 'ERROR_MESSAGE' || step.status === 'ERROR') {
+        activeFocus = null;
         const errText = String(step.content || '执行过程中出现错误').trim();
         lastPreview = stripInlineAttachmentMarkdown(errText).slice(0, 140);
         const errMs = createdAt ? Date.parse(createdAt) : 0;
@@ -1378,7 +1652,11 @@ export class BrainScanner {
       lastStepType,
       inferredWorkspace,
       detectedModelRaw,
+      detectedModelMs,
       detectedMode,
+      activeFocus,
+      taskSteps,
+      lastProgressUpdatedMs,
       unansweredQuestion,
       spawnedSubagents,
       hasPendingBackgroundTasks,
@@ -1885,12 +2163,31 @@ export class BrainScanner {
   resolveModelAndMode(convId, parsed) {
     const savedMeta = this.metaStore ? this.metaStore.getConversationMeta(convId) : null;
     const hook = this.liveHooks.get(convId);
-    const hookInfo = lookupModelInfo(hook?.modelName);
-    const transcriptInfo = lookupModelInfo(parsed.detectedModelRaw);
-    const detectedInfo = hookInfo || transcriptInfo;
+    const catalog = this.modelCatalogProvider ? this.modelCatalogProvider() : null;
+    const dynamicFamilies = catalog?.modelFamilies || null;
+    const defaultModelId = catalog?.defaultModelId || null;
+
+    const hookInfo = lookupModelInfo(hook?.modelName, dynamicFamilies, defaultModelId);
+    const transcriptInfo = lookupModelInfo(parsed.detectedModelRaw, dynamicFamilies, defaultModelId);
+
+    // Authoritative transcript PLANNER_RESPONSE.model / <USER_SETTINGS_CHANGE> wins over repeated unchanged hook.modelName.
+    // Only let hook.modelName override transcript when hook explicitly reported a model change AFTER the transcript timestamp.
+    const hookModelChangedMs = hook?.modelChangedAt || 0;
+    const transcriptModelMs = parsed.detectedModelMs || 0;
+    let detectedInfo = null;
+    if (hookInfo && transcriptInfo) {
+      const hookSwitchedAfterTranscript =
+        hookInfo.id !== transcriptInfo.id &&
+        hookModelChangedMs > 0 &&
+        transcriptModelMs > 0 &&
+        hookModelChangedMs > transcriptModelMs + 2000;
+      detectedInfo = hookSwitchedAfterTranscript ? hookInfo : transcriptInfo;
+    } else {
+      detectedInfo = transcriptInfo || hookInfo;
+    }
     // Always prioritize Desktop's real running model over stale local preferences;
     // fall back to savedMeta.desiredModel ONLY when a newly created session has not yet emitted a model change.
-    const fallbackCreatedInfo = lookupModelInfo(savedMeta?.desiredModel);
+    const fallbackCreatedInfo = lookupModelInfo(savedMeta?.desiredModel, dynamicFamilies, defaultModelId);
     const effective = detectedInfo || fallbackCreatedInfo;
     return {
       detectedModelId: detectedInfo?.id || null,
@@ -1899,6 +2196,30 @@ export class BrainScanner {
       currentModelShort: effective?.shortLabel || null,
       sessionMode: savedMeta?.sessionMode || parsed.detectedMode || 'agent',
     };
+  }
+
+  resolveActiveProgress(convId, parsed, runStatus) {
+    const isRunning = runStatus?.state === 'running';
+    const live = this.liveProgress.get(convId);
+    const liveFresh = Boolean(live && Date.now() - (live.updatedAt || 0) < 90_000);
+    const transcriptMs = parsed?.lastProgressUpdatedMs || 0;
+    const preferLive = Boolean(liveFresh && (live.updatedAt || 0) >= transcriptMs);
+
+    const rawSteps = preferLive && Array.isArray(live?.steps) && live.steps.length > 0
+      ? live.steps
+      : (Array.isArray(parsed?.taskSteps) ? parsed.taskSteps : []);
+    const activeFocus = isRunning
+      ? ((preferLive ? live?.focus : null) || parsed?.activeFocus || (liveFresh ? live?.focus : null) || null)
+      : null;
+
+    // Only surface checklist while active OR while the current turn has visible checklist progress.
+    const taskSteps = rawSteps.map((s) => ({ title: s.title, status: s.status }));
+    const progressRevision = createHash('sha1')
+      .update(JSON.stringify({ f: activeFocus, s: taskSteps }))
+      .digest('hex')
+      .slice(0, 10);
+
+    return { activeFocus, taskSteps, progressRevision };
   }
 
   async scanAll({ includeMetadata = true, includeKnownProjects = true } = {}) {
@@ -1920,8 +2241,10 @@ export class BrainScanner {
       for (const entry of entries) {
         if (!entry.isDirectory() || !SAFE_CONV_RE.test(entry.name)) continue;
         const convId = entry.name;
-        const dbEntry = dbIndex.get(convId) || null;
-        if (dbEntry?.killed) continue;
+        if (this.metaStore?.isConversationDeleted?.(convId)) continue;
+        const rawDbEntry = dbIndex.get(convId) || null;
+        if (rawDbEntry?.killed) continue;
+        const dbEntry = this.#applyConfirmedOverride(convId, rawDbEntry);
 
         const convDir = join(brainRoot, convId);
         let dirStat;
@@ -2012,12 +2335,17 @@ export class BrainScanner {
         }
       }
       if (runStatus.state === 'running' && hook && hook.activity !== 'idle' && nowScanMs - hook.updatedAt < 90_000) {
-        updatedMs = Math.max(updatedMs, hook.updatedAt);
+        updatedMs = Math.max(updatedMs, hook.turnUpdatedAt || hook.updatedAt);
       }
       const updatedAt = c.parsed.lastTimestamp && updatedMs === c.parsed.mtimeMs
         ? c.parsed.lastTimestamp
         : new Date(updatedMs).toISOString();
       const modelAndMode = this.resolveModelAndMode(c.id, c.parsed);
+      const progress = this.resolveActiveProgress(c.id, c.parsed, runStatus);
+      const effectiveActivityDetail =
+        runStatus.activity === 'waiting'
+          ? runStatus.detail
+          : (progress.activeFocus || runStatus.detail);
       const pinned = Boolean(dbEntry?.pinned);
       const archived = Boolean(dbEntry?.archived);
       const flagged = Boolean(savedMeta?.flagged);
@@ -2066,6 +2394,7 @@ export class BrainScanner {
         }
       }
 
+      this.latestTaskStepsByConv.set(c.id, progress.taskSteps);
       byId.set(c.id, {
         id: c.id,
         title,
@@ -2087,7 +2416,11 @@ export class BrainScanner {
         artifactCount: c.artifacts.length,
         artifacts: c.artifacts,
         runState: runStatus.state,
-        activityDetail: runStatus.detail,
+        activityDetail: effectiveActivityDetail,
+        activeFocus: progress.activeFocus,
+        taskStepsCount: progress.taskSteps.length,
+        taskStepsDoneCount: progress.taskSteps.filter((s) => s.status === 'done' || s.status === 'skipped').length,
+        progressRevision: progress.progressRevision,
         currentModelId: modelAndMode.currentModelId,
         currentModelDisplay: modelAndMode.currentModelDisplay,
         currentModelShort: modelAndMode.currentModelShort,
@@ -2208,11 +2541,14 @@ export class BrainScanner {
 
   async getConversationDetail(convId) {
     if (!SAFE_CONV_RE.test(convId)) return null;
+    if (this.metaStore?.isConversationDeleted?.(convId)) return null;
     for (const appData of this.discoverAppDataDirs()) {
       const convDir = join(appData, 'brain', convId);
       if (!existsSync(convDir)) continue;
       const dbIndex = this.readDesktopSummariesIndex(appData);
-      const dbEntry = dbIndex.get(convId) || null;
+      const rawDbEntry = dbIndex.get(convId) || null;
+      if (rawDbEntry?.killed) return null;
+      const dbEntry = this.#applyConfirmedOverride(convId, rawDbEntry);
       const parsed = this.parseTranscript(convDir);
       const artifacts = this.listArtifacts(convDir);
       const meta = dbEntry ? (this.metadataCache.get(convId)?.meta || null) : await this.resolveMetadata(convId);
@@ -2220,6 +2556,11 @@ export class BrainScanner {
       const pendingInteraction = this.resolvePendingInteraction(convId, parsed, convDir);
       const runStatus = this.computeRunState(convId, parsed, dbEntry, pendingInteraction);
       const modelAndMode = this.resolveModelAndMode(convId, parsed);
+      const progress = this.resolveActiveProgress(convId, parsed, runStatus);
+      const effectiveActivityDetail =
+        runStatus.activity === 'waiting'
+          ? runStatus.detail
+          : (progress.activeFocus || runStatus.detail);
 
       const desktopProjects = this.readDesktopProjects();
       const hook = this.liveHooks.get(convId);
@@ -2318,7 +2659,10 @@ export class BrainScanner {
         workspacePath: workspacePath || null,
         workspaceName,
         runState: runStatus.state,
-        activityDetail: runStatus.detail,
+        activityDetail: effectiveActivityDetail,
+        activeFocus: progress.activeFocus,
+        taskSteps: progress.taskSteps,
+        progressRevision: progress.progressRevision,
         hasPendingBackgroundTasks: pendingBg.hasPendingBackgroundTasks,
         notFullyIdle: Boolean(dbEntry?.notFullyIdle),
         detectedModelId: modelAndMode.detectedModelId,
@@ -2338,6 +2682,7 @@ export class BrainScanner {
 
   resolveUploadedFilePath(convId, fileName) {
     if (!SAFE_CONV_RE.test(convId)) return null;
+    if (this.isConversationDeletedOrKilled(convId)) return null;
     const cleanName = basename(String(fileName || '').trim());
     if (!cleanName || cleanName.startsWith('.')) return null;
 

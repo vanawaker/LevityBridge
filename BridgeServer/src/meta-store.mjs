@@ -222,6 +222,23 @@ export class MetaStore {
     return this.conversations[convId];
   }
 
+  markConversationDeleted(convId) {
+    if (!convId) return;
+    const nowMs = Date.now();
+    this.pendingMessages.delete(convId);
+    this.hookInjections.delete(convId);
+    this.conversations[convId] = {
+      deleted: true,
+      deletedAtMs: nowMs,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    this.#saveMeta();
+  }
+
+  isConversationDeleted(convId) {
+    return Boolean(convId && this.conversations[convId]?.deleted === true);
+  }
+
   setConversationSettings(convId, { model, mode } = {}) {
     if (!convId) return null;
     const prev = this.conversations[convId] || {};

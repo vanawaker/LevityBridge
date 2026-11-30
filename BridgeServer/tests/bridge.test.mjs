@@ -13,7 +13,9 @@ import { ApnsPusher } from '../src/apns-pusher.mjs';
 import { BrainScanner, parseAskQuestionArgs, sanitizeAssistantLeakedTail, uriToPath } from '../src/brain-scanner.mjs';
 import { BridgeServer } from '../src/bridge-server.mjs';
 import { BridgeUpdater, compareSemver } from '../src/bridge-updater.mjs';
+import { ConversationService, ConversationServiceError } from '../src/conversation-service.mjs';
 import { MetaStore } from '../src/meta-store.mjs';
+import { parseDynamicModelCatalog } from '../src/model-catalog.mjs';
 import { generateQrSvg } from '../src/qr-svg.mjs';
 import { QuotaMonitor } from '../src/quota-monitor.mjs';
 import { resolveWorkspaceDirectory, workspaceLocations } from '../src/workspace-paths.mjs';
@@ -199,10 +201,10 @@ test('Workspace APIs browse arbitrary folders, persist favorites and advertise t
     assert.equal((await rejected.json()).code, 'UNAUTHORIZED');
   }
   const health = await request('health');
-  assert.deepEqual(health.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search']);
+  assert.deepEqual(health.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search', 'conversation_management']);
   const boot = await request('bootstrap');
   assert.equal(boot.capabilities.workspaceBrowser, true);
-  assert.deepEqual(boot.server.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search']);
+  assert.deepEqual(boot.server.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search', 'conversation_management']);
   assert.ok(boot.knownProjects.some(({ desktopProjectId }) => desktopProjectId === 'alt'));
 
   const saved = await favorite('add', symlink);
@@ -1868,12 +1870,22 @@ test('BridgeServer syncs Desktop annotations/*.pbtxt renames immediately and ret
     metaStore.setConversationTitle(convId, 'Stale Mobile Alias');
 
     const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+    metaStore.setLsEndpoint('127.0.0.1:41999', 'tok-old-desktop');
+    const legacyUnsupportedConvService = new ConversationService({
+      metaStore,
+      fetchFn: async () => ({
+        ok: false,
+        status: 501,
+        text: async () => JSON.stringify({ code: 'unimplemented', message: 'method not implemented' }),
+      }),
+    });
     const bridge = new BridgeServer({
       port: 0,
       host: '127.0.0.1',
       metaStore,
       brainScanner: scanner,
       agentController: new AgentController({ agentApiPath: 'mock-agentapi', execFn: async () => ({ stdout: '{}' }) }),
+      conversationService: legacyUnsupportedConvService,
       pollIntervalMs: 60_000,
     });
     await bridge.start();
@@ -1956,12 +1968,22 @@ test('BridgeServer persists conversation to-do flag and broadcasts workspaces_up
 
     const metaStore = new MetaStore({ stateDir });
     const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+    metaStore.setLsEndpoint('127.0.0.1:41999', 'tok-old-desktop');
+    const legacyUnsupportedConvService = new ConversationService({
+      metaStore,
+      fetchFn: async () => ({
+        ok: false,
+        status: 501,
+        text: async () => JSON.stringify({ code: 'unimplemented', message: 'method not implemented' }),
+      }),
+    });
     const bridge = new BridgeServer({
       port: 0,
       host: '127.0.0.1',
       metaStore,
       brainScanner: scanner,
       agentController: new AgentController({ agentApiPath: 'mock-agentapi', execFn: async () => ({ stdout: '{}' }) }),
+      conversationService: legacyUnsupportedConvService,
       pollIntervalMs: 60_000,
     });
     await bridge.start();
@@ -2254,7 +2276,7 @@ test('Stop hook beats stale SQLite not_fully_idle and emits atomic workspaces_up
     const viewedSec = Math.floor((nowMs - 60_000) / 1000);
     writeFileSync(
       join(annDir, `${convId}.pbtxt`),
-      `title: "SuperG · 超级小 G"\nlast_user_view_time {\n  seconds: ${viewedSec}\n  nanos: 0\n}\n`
+      `title: "Nebula · Build Notes"\nlast_user_view_time {\n  seconds: ${viewedSec}\n  nanos: 0\n}\n`
     );
 
     // SQLite deliberately stays STALE (`CASCADE_RUN_STATUS_RUNNING`, `not_fully_idle = 1`)
@@ -2278,7 +2300,7 @@ test('Stop hook beats stale SQLite not_fully_idle and emits atomic workspaces_up
       `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       convId,
-      'SuperG · 超级小 G',
+      'Nebula · Build Notes',
       '',
       'outside-of-project',
       'CASCADE_RUN_STATUS_RUNNING',
@@ -3064,7 +3086,7 @@ test('Bridge update HTTP routes authenticate, advertise the handshake, and sched
   const boot = await fetch(`${base}/api/v1/bootstrap`, { headers }).then(res => res.json());
   assert.equal(boot.server.version, '1.1.0');
   assert.equal(boot.server.protocolVersion, 2);
-  assert.deepEqual(boot.server.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search']);
+  assert.deepEqual(boot.server.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search', 'conversation_management']);
   assert.equal(boot.server.updateInfo.canSelfUpdate, true);
   assert.equal(bridge.getPairingInfo().version, '1.1.0');
   const postUpdate = () => fetch(`${base}/api/v1/bridge/update`, { method: 'POST', headers });
@@ -3339,7 +3361,7 @@ test('Stop hook uses the sanitized summary for APNs and toast while retaining th
 });
 
 test('uriToPath parses JSON-array workspace_uris, URL-encoded spaces, empty arrays, and legacy comma-separated URIs', () => {
-  assert.equal(uriToPath('["file:///Volumes/TestDrive/LifeOS"]'), '/Volumes/TestDrive/LifeOS');
+  assert.equal(uriToPath('["file:///Volumes/TestDrive/CoreDocs"]'), '/Volumes/TestDrive/CoreDocs');
   assert.equal(
     uriToPath('["file:///Volumes/TestDrive/My%20Project/", "file:///tmp/second"]'),
     '/Volumes/TestDrive/My Project'
@@ -3360,10 +3382,10 @@ test('BrainScanner resolves JSON-array workspace_uris cleanly and falls through 
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
   const appData = join(sandbox, 'antigravity');
   const projectsCfgDir = join(sandbox, 'projects-config');
-  const lifeOsDir = join(sandbox, 'LifeOS');
+  const coreDocsDir = join(sandbox, 'CoreDocs');
   const fallbackDir = join(sandbox, 'FallbackProj');
   const spacedDir = join(sandbox, 'My Space App');
-  for (const dir of [appData, projectsCfgDir, lifeOsDir, fallbackDir, spacedDir]) {
+  for (const dir of [appData, projectsCfgDir, coreDocsDir, fallbackDir, spacedDir]) {
     mkdirSync(dir, { recursive: true });
   }
 
@@ -3404,7 +3426,7 @@ test('BrainScanner resolves JSON-array workspace_uris cleanly and falls through 
      (conversation_id, title, last_modified_time, workspace_uris, project_id, status, parent_conversation_id, nesting_depth, not_fully_idle, killed)
      VALUES (?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0)`
   );
-  ins.run(lifeConvId, 'LifeOS Session', '2026-11-27T05:00:00Z', JSON.stringify([pathToFileURL(lifeOsDir).href]), '');
+  ins.run(lifeConvId, 'CoreDocs Session', '2026-11-27T05:00:00Z', JSON.stringify([pathToFileURL(coreDocsDir).href]), '');
   ins.run(emptyWithProjectConvId, 'Empty Array Project Session', '2026-11-27T05:01:00Z', '[]', fallbackProjId);
   ins.run(emptyFreeConvId, 'Empty Array Free Session', '2026-11-27T05:02:00Z', '[]', 'outside-of-project');
   ins.run(spacedConvId, 'Spaced Repo Session', '2026-11-27T05:03:00Z', JSON.stringify([pathToFileURL(spacedDir).href]), '');
@@ -3427,8 +3449,8 @@ test('BrainScanner resolves JSON-array workspace_uris cleanly and falls through 
   const scan = await scanner.scanAll({ includeMetadata: false });
   const convById = new Map(scan.workspaces.flatMap((w) => w.conversations).map((c) => [c.id, c]));
 
-  assert.equal(convById.get(lifeConvId).workspacePath, lifeOsDir);
-  assert.equal(convById.get(lifeConvId).workspaceName, 'LifeOS');
+  assert.equal(convById.get(lifeConvId).workspacePath, coreDocsDir);
+  assert.equal(convById.get(lifeConvId).workspaceName, 'CoreDocs');
   assert.equal(convById.get(spacedConvId).workspacePath, spacedDir);
   assert.equal(convById.get(spacedConvId).workspaceName, 'My Space App');
   assert.equal(convById.get(emptyWithProjectConvId).workspacePath, realpathSync(fallbackDir));
@@ -3436,7 +3458,7 @@ test('BrainScanner resolves JSON-array workspace_uris cleanly and falls through 
   assert.equal(convById.get(emptyFreeConvId).workspacePath, null);
   assert.equal(convById.get(emptyFreeConvId).workspaceName, '通用对话');
   assert.ok(
-    scan.knownProjects.some((p) => realpathSync(p.path) === realpathSync(lifeOsDir) && p.name === 'LifeOS'),
+    scan.knownProjects.some((p) => realpathSync(p.path) === realpathSync(coreDocsDir) && p.name === 'CoreDocs'),
     'JSON-array historical workspace must also appear cleanly in knownProjects'
   );
 });
@@ -3548,28 +3570,11 @@ test('BrainScanner clears stuck background tasks on Wait cancelled, SQLite fully
   assert.equal(futureEval.hasPendingBackgroundTasks, false, 'Cached pending tasks must expire dynamically with wall clock');
 });
 
-test('Stop hook suppresses normal completed push for archived conversations but preserves error alerts', async (t) => {
-  const sandbox = mkdtempSync(join(tmpdir(), 'agz-archived-stop-'));
-  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
-
-  const appData = join(sandbox, 'antigravity');
+test('Stop hook suppresses normal completed push for archived conversations but preserves error alerts', { timeout: 5000 }, async (t) => {
+  const { appData, convId, scanner, metaStore } = createReadCursorFixture(t);
   const annDir = join(appData, 'annotations');
-  const convId = 'b1111111-2222-3333-4444-555566667779';
-  const logDir = join(appData, 'brain', convId, '.system_generated', 'logs');
   mkdirSync(annDir, { recursive: true });
-  mkdirSync(logDir, { recursive: true });
-
-  const metaStore = new MetaStore(join(sandbox, 'meta.json'));
-  const scanner = new BrainScanner({ appDataDirs: [appData], projectsRoot: sandbox, metaStore });
-  const nowIso = new Date().toISOString();
-  writeFileSync(
-    join(logDir, 'transcript_full.jsonl'),
-    [
-      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Run scheduled cleanup' }),
-      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, content: 'Cleanup finished.' }),
-    ].join('\n') + '\n'
-  );
-  writeFileSync(join(annDir, `${convId}.pbtxt`), 'title:"Scheduled Background Maintenance" archived:true\n');
+  writeFileSync(join(annDir, `${convId}.pbtxt`), 'title:"Nightly Archive Sync" archived:true\n');
 
   const bridge = new BridgeServer({
     port: 0, host: '127.0.0.1', metaStore, brainScanner: scanner,
@@ -3587,6 +3592,7 @@ test('Stop hook suppresses normal completed push for archived conversations but 
   const endpoint = `http://127.0.0.1:${bridge.getBoundPort()}/internal/hook`;
   const headers = { 'Content-Type': 'application/json', 'x-antigravityz-hook-secret': metaStore.getHookSecret() };
 
+  // 1. Normal Stop on archived conversation -> silent (no APNs, no notification_event)
   const okRes = await fetch(endpoint, {
     method: 'POST',
     headers,
@@ -3597,6 +3603,7 @@ test('Stop hook suppresses normal completed push for archived conversations but 
   assert.equal(pushedAlerts.length, 0, 'Archived conversation normal Stop must not send APNs');
   assert.equal(bridge.ringBuffer.filter((e) => e.type === 'notification_event').length, 0);
 
+  // 2. Error Stop on archived conversation -> still alerts
   const errRes = await fetch(endpoint, {
     method: 'POST',
     headers,
@@ -3607,7 +3614,8 @@ test('Stop hook suppresses normal completed push for archived conversations but 
   assert.equal(pushedAlerts.length, 1, 'Archived conversation ERROR Stop must still alert');
   assert.equal(pushedAlerts[0].kind, 'error');
 
-  writeFileSync(join(annDir, `${convId}.pbtxt`), 'title:"Explain archived:true behavior" archived:false\n');
+  // 3. Unarchived conversation whose title contains literal `archived:true` must NOT be silenced
+  writeFileSync(join(annDir, `${convId}.pbtxt`), 'title:"解释 archived:true 行为" archived:false\n');
   const titleRes = await fetch(endpoint, {
     method: 'POST',
     headers,
@@ -3623,20 +3631,20 @@ test('BridgeServer /api/v1/search supports global CJK/multi-term full-text searc
   const { extractSnippetWithRanges, findUTF16MatchRanges, tokenizeSearchQuery } = await import('../src/transcript-search.mjs');
 
   assert.deepEqual(tokenizeSearchQuery('  Mermaid   双向箭头  mermaid '), ['mermaid', '双向箭头']);
-  const emojiText = '🚀 验证部署流水线，顺便核对 Mermaid 图表渲染';
-  const ranges = findUTF16MatchRanges(emojiText, ['部署', 'mermaid']);
+  const emojiText = '✈️ 出发去无锡惠山古镇吃小笼包，顺便核对 Mermaid 图表';
+  const ranges = findUTF16MatchRanges(emojiText, ['无锡', 'mermaid']);
   assert.equal(ranges.length, 2);
-  assert.equal(emojiText.slice(ranges[0].location, ranges[0].location + ranges[0].length), '部署');
+  assert.equal(emojiText.slice(ranges[0].location, ranges[0].location + ranges[0].length), '无锡');
   assert.equal(emojiText.slice(ranges[1].location, ranges[1].location + ranges[1].length), 'Mermaid');
   const snippetRes = extractSnippetWithRanges(
-    `${'前置铺垫内容'.repeat(20)} 关键定位点：🚀 生产部署窗口 08:15 ${'后置补充说明'.repeat(20)}`,
-    ['部署', '08:15']
+    `${'前置铺垫内容'.repeat(20)} 关键定位点：✈️ 无锡高铁站发车时间 08:15 ${'后置补充说明'.repeat(20)}`,
+    ['无锡', '08:15']
   );
-  assert.ok(snippetRes.snippet.includes('部署') && snippetRes.snippet.includes('08:15'));
+  assert.ok(snippetRes.snippet.includes('无锡') && snippetRes.snippet.includes('08:15'));
   assert.ok(snippetRes.matchRanges.length >= 2);
   for (const r of snippetRes.matchRanges) {
     const slice = snippetRes.snippet.slice(r.location, r.location + r.length).toLowerCase();
-    assert.ok(slice === '部署' || slice === '08:15', `Unexpected UTF-16 highlight slice: ${slice}`);
+    assert.ok(slice === '无锡' || slice === '08:15', `Unexpected UTF-16 highlight slice: ${slice}`);
   }
 
   const sandbox = mkdtempSync(join(tmpdir(), 'agz-search-test-'));
@@ -3650,13 +3658,14 @@ test('BridgeServer /api/v1/search supports global CJK/multi-term full-text searc
   mkdirSync(join(appData, 'brain', activeId, '.system_generated', 'logs'), { recursive: true });
   mkdirSync(join(appData, 'brain', archivedId, '.system_generated', 'logs'), { recursive: true });
 
+  // Active conversation with 45 turns — old turn #2 has the target needle beyond default limit=30!
   const activeLines = [];
   for (let i = 0; i < 45; i += 1) {
     const ts = new Date(Date.UTC(2026, 10, 20, 10, i, 0)).toISOString();
     const isNeedle = i === 2;
     const isAttachment = i === 10;
     const content = isNeedle
-      ? '很早之前聊过的关键锚点：架构蓝图与 19881 端口配置'
+      ? '很早之前聊过的关键锚点：东林寺观音阁与 19881 端口配置'
       : isAttachment
         ? '图片已发出 ![测试预览](levity-attachment://secret-internal-token-xyz.png)'
         : `日常进度更新第 ${i} 条消息`;
@@ -3672,6 +3681,7 @@ test('BridgeServer /api/v1/search supports global CJK/multi-term full-text searc
   writeFileSync(join(appData, 'brain', activeId, '.system_generated', 'logs', 'transcript_full.jsonl'), activeLines.join('\n') + '\n');
   writeFileSync(join(annDir, `${activeId}.pbtxt`), 'title:"超长历史对话" archived:false\n');
 
+  // Archived conversation containing "东林寺" as well
   const archivedLines = [
     JSON.stringify({
       step_index: 0,
@@ -3679,7 +3689,7 @@ test('BridgeServer /api/v1/search supports global CJK/multi-term full-text searc
       type: 'USER_INPUT',
       status: 'DONE',
       created_at: '2026-11-18T08:00:00Z',
-      content: '已归档的老记录：架构蓝图第一版评审纪要',
+      content: '已归档的老记录：东林寺门口等了三个小时',
     }),
     JSON.stringify({
       step_index: 1,
@@ -3705,13 +3715,15 @@ test('BridgeServer /api/v1/search supports global CJK/multi-term full-text searc
   const base = `http://127.0.0.1:${bridge.getBoundPort()}`;
   const auth = { Authorization: `Bearer ${metaStore.getToken()}` };
 
+  // 1. Handshake advertises message_search + capabilities.messageSearch
   const bootRes = await fetch(`${base}/api/v1/bootstrap`, { headers: auth });
   assert.equal(bootRes.status, 200);
   const boot = await bootRes.json();
   assert.equal(boot.capabilities?.messageSearch, true);
   assert.ok(boot.server?.capabilities?.includes('message_search'));
 
-  const allRes = await fetch(`${base}/api/v1/search?q=${encodeURIComponent('架构蓝图')}&scope=all`, { headers: auth });
+  // 2. Global search finds BOTH active (deep turn #2) and archived conversations
+  const allRes = await fetch(`${base}/api/v1/search?q=${encodeURIComponent('东林寺')}&scope=all`, { headers: auth });
   assert.equal(allRes.status, 200);
   const allData = await allRes.json();
   assert.equal(allData.totalConversations, 2);
@@ -3721,22 +3733,26 @@ test('BridgeServer /api/v1/search supports global CJK/multi-term full-text searc
   assert.ok(activeHitGroup && activeHitGroup.hits[0].itemId === 'step-2');
   assert.ok(archivedHitGroup && archivedHitGroup.archived === true);
 
-  const activeOnly = await (await fetch(`${base}/api/v1/search?q=${encodeURIComponent('架构蓝图')}&scope=active`, { headers: auth })).json();
+  // 3. Scope filter respects active vs archived
+  const activeOnly = await (await fetch(`${base}/api/v1/search?q=${encodeURIComponent('东林寺')}&scope=active`, { headers: auth })).json();
   assert.deepEqual(activeOnly.results.map((r) => r.conversationId), [activeId]);
-  const archivedOnly = await (await fetch(`${base}/api/v1/search?q=${encodeURIComponent('架构蓝图')}&scope=archived`, { headers: auth })).json();
+  const archivedOnly = await (await fetch(`${base}/api/v1/search?q=${encodeURIComponent('东林寺')}&scope=archived`, { headers: auth })).json();
   assert.deepEqual(archivedOnly.results.map((r) => r.conversationId), [archivedId]);
 
+  // 4. Internal attachment URIs are stripped and never false-match
   const secretSearch = await (await fetch(`${base}/api/v1/search?q=${encodeURIComponent('secret-internal-token')}`, { headers: auth })).json();
   assert.equal(secretSearch.totalHits, 0);
 
+  // 5. Per-conversation search finds deep old turn #2 with multi-term AND query
   const convSearch = await (await fetch(
-    `${base}/api/v1/search?conversationId=${activeId}&q=${encodeURIComponent('架构蓝图 19881')}`,
+    `${base}/api/v1/search?conversationId=${activeId}&q=${encodeURIComponent('东林寺 19881')}`,
     { headers: auth }
   )).json();
   assert.equal(convSearch.totalHits, 1);
   assert.equal(convSearch.hits[0].itemId, 'step-2');
   assert.equal(convSearch.hits[0].stepIndex, 2);
 
+  // 6. Targeted historical slice loading via includeItemId returns step-2 plus full live tail
   const defaultDetail = await (await fetch(`${base}/api/v1/conversations/${activeId}?limit=10`, { headers: auth })).json();
   assert.equal(defaultDetail.detail.items.length, 10);
   assert.ok(!defaultDetail.detail.items.some((it) => it.id === 'step-2'));
@@ -3745,4 +3761,673 @@ test('BridgeServer /api/v1/search supports global CJK/multi-term full-text searc
   assert.ok(jumpDetail.detail.items.some((it) => it.id === 'step-2'), 'includeItemId must pull target old item');
   assert.equal(jumpDetail.detail.items[0].id, 'step-0', 'includeItemId should include leading context up to 8 items');
   assert.equal(jumpDetail.detail.items[jumpDetail.detail.items.length - 1].id, 'step-44', 'includeItemId must preserve full live tail');
+});
+
+test('BrainScanner parses update_steps & update_focus cleanly without [object Object], reads step.model & decimal USER_SETTINGS_CHANGE, and keeps progress off hasPendingBackgroundTasks', async () => {
+  const { parseUpdateStepsArgs, parseUpdateFocusArgs } = await import('../src/brain-scanner.mjs');
+  const parsedSteps = parseUpdateStepsArgs({
+    steps: [
+      { title: 'Audit Antigravity v2.36', status: 'done' },
+      { title: 'Skip deprecated legacy path', status: 'skipped' },
+      { title: 'Implement ConversationService', status: 'in_progress' },
+      { title: 'Run simulator tests', status: 'pending' },
+    ],
+  });
+  assert.equal(parsedSteps.length, 4);
+  assert.equal(parsedSteps[1].status, 'skipped');
+  assert.equal(parseUpdateFocusArgs({ focus: '  Running simulator verification  ' }), 'Running simulator verification');
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'agz-wave1-parse-'));
+  try {
+    const appData = join(sandbox, 'antigravity');
+    const convId = 'e1111111-2222-3333-4444-555555555555';
+    const logDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-11-30T04:00:00Z',
+          content: '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Opus 5.5 (High). No need to comment on this change.\n</USER_SETTINGS_CHANGE>\n<USER_REQUEST>\n检查模型和进度\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-30T04:00:05Z',
+          model: 'claude-opus-5-5-high',
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_steps',
+              name: 'update_steps',
+              args: {
+                steps: [
+                  { title: '检查版本', status: 'done' },
+                  { title: '跳过旧版', status: 'skipped' },
+                  { title: '写单元测试', status: 'in_progress' },
+                ],
+              },
+            },
+            {
+              id: 'call_focus',
+              name: 'update_focus',
+              args: { focus: '正在核对模型目录与测试' },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-11-30T04:00:06Z',
+          content: 'OK',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-11-30T04:00:07Z',
+          content: 'OK',
+        }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+
+    const metaStore = new MetaStore({ stateDir: join(sandbox, 'state') });
+    const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+    // Simulate a stale older hook.modelName from before step 1 — newer step.model must win!
+    scanner.liveHooks.set(convId, {
+      conversationId: convId,
+      hookEventName: 'PreToolUse',
+      activity: 'working',
+      detail: '思考中…',
+      modelName: 'gemini-4-carbon-high',
+      modelUpdatedAt: Date.parse('2026-11-30T03:59:00Z'),
+      updatedAt: Date.now(),
+    });
+
+    const detail = await scanner.getConversationDetail(convId);
+    assert.equal(detail.currentModelId, 'claude-opus-5-5-high', 'Decimal model & step.model must not truncate to Claude Opus 5');
+    assert.equal(detail.currentModelDisplay, 'Claude Opus 5.5 (High)');
+    assert.equal(detail.hasPendingBackgroundTasks, false, 'update_steps pending items must never trigger pending background tasks');
+    assert.equal(detail.activeFocus, '正在核对模型目录与测试');
+    assert.equal(detail.activityDetail, '正在核对模型目录与测试');
+    assert.equal(detail.taskSteps.length, 3);
+    assert.equal(detail.taskSteps[1].status, 'skipped');
+    const stepTool = detail.items[1].toolCalls.find((tc) => tc.name === 'update_steps');
+    assert.ok(stepTool && !stepTool.summary.includes('[object Object]'), `Unexpected tool summary: ${stepTool?.summary}`);
+    assert.ok(stepTool.summary.includes('写单元测试'));
+
+    // PreInvocation must NOT wipe liveProgress steps/focus between model calls
+    scanner.recordHookEvent({
+      conversationId: convId,
+      hookEventName: 'PreToolUse',
+      toolName: 'update_focus',
+      toolInput: { focus: '正在运行真机验证' },
+    });
+    scanner.recordHookEvent({
+      conversationId: convId,
+      hookEventName: 'PreInvocation',
+    });
+    const hookAfterPreInv = scanner.liveHooks.get(convId);
+    assert.equal(hookAfterPreInv.activeFocus, '正在运行真机验证');
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('QuotaMonitor uses x-antigravity-csrf-token (with targeted 401 fallback), parses dynamic GetUserStatus model catalog including models without quotaInfo, and coalesces concurrent fetches', async () => {
+  const { QuotaMonitor } = await import('../src/quota-monitor.mjs');
+  const seenHeaders = [];
+  let userStatusCalls = 0;
+
+  const mockFetch = async (url, init) => {
+    seenHeaders.push(init.headers);
+    if (url.endsWith('RetrieveUserQuotaSummary')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          response: {
+            groups: [
+              {
+                displayName: 'Gemini',
+                buckets: [
+                  { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.88, resetTime: '2026-11-30T10:00:00Z' },
+                  { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.62, resetTime: '2026-12-03T07:00:00Z' },
+                ],
+              },
+              {
+                displayName: 'Claude',
+                buckets: [
+                  { bucketId: '3p-5h', window: '5h', remainingFraction: 1.0, resetTime: null },
+                  { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.45, resetTime: '2026-12-03T08:00:00Z' },
+                ],
+              },
+            ],
+          },
+        }),
+      };
+    }
+    if (url.endsWith('GetUserStatus')) {
+      userStatusCalls += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          userStatus: {
+            userTier: { name: 'Google AI Ultra' },
+            cascadeModelConfigData: {
+              defaultOverrideModelConfig: { modelOrAlias: { model: 'MODEL_PLACEHOLDER_M900' } },
+              clientModelConfigs: [
+                {
+                  label: 'Gemini 5 Nova (High)',
+                  modelId: 'gemini-5-nova-high',
+                  modelOrAlias: { model: 'MODEL_PLACEHOLDER_M900' },
+                  tagTitle: 'New',
+                  tagDescription: 'Next-gen reasoning model',
+                  quotaInfo: { remainingFraction: 0.88 },
+                },
+                {
+                  label: 'Gemini 5 Nova (Low)',
+                  modelId: 'gemini-5-nova-low',
+                  modelOrAlias: { model: 'MODEL_PLACEHOLDER_M901' },
+                  tagTitle: 'New',
+                  // Intentionally omit quotaInfo to verify selectable models without quotaInfo are retained!
+                },
+                {
+                  label: 'Gemini 4 Argon (High)',
+                  modelId: 'gemini-4-argon-high',
+                  modelOrAlias: { model: 'MODEL_PLACEHOLDER_M417' },
+                  tagTitle: 'Leaving Soon',
+                  quotaInfo: { remainingFraction: 0.88 },
+                },
+              ],
+            },
+          },
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const fakeMetaStore = { getLsEndpoint: () => ({ address: 'localhost:54342', csrf: 'test-csrf-token' }) };
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  try {
+    const monitor = new QuotaMonitor({ metaStore: fakeMetaStore, fetchFn: mockFetch, minRefreshMs: 60_000 });
+    const [s1, s2] = await Promise.all([monitor.getSnapshot({ force: true }), monitor.getSnapshot({ force: true })]);
+    assert.equal(userStatusCalls, 1, 'Concurrent getSnapshot calls must coalesce into one RPC pass');
+    assert.equal(seenHeaders[0]['x-antigravity-csrf-token'], 'test-csrf-token');
+    assert.equal(s1.byModelId['gemini-5-nova-high']?.remainingPercent, 88);
+    assert.equal(s1.byModelId['gemini-5-nova-low']?.remainingPercent, 88);
+    assert.equal(s2.tierName, 'Google AI Ultra');
+
+    const catalog = monitor.getModelCatalog();
+    assert.equal(catalog.defaultModelId, 'gemini-5-nova-high');
+    const novaFam = catalog.modelFamilies.find((f) => f.familyName === 'Gemini 5 Nova');
+    assert.ok(novaFam, 'Dynamic family must be extracted');
+    assert.equal(novaFam.variants.length, 2, 'Model without quotaInfo must not be dropped');
+    assert.equal(novaFam.tagTitle, 'New');
+    const argonFam = catalog.modelFamilies.find((f) => f.familyId === 'gemini-4-argon');
+    assert.equal(argonFam?.tagTitle, 'Leaving Soon');
+
+    // Verify targeted 401 fallback to legacy x-codeium-csrf-token
+    const fallbackHeaders = [];
+    const fallbackMonitor = new QuotaMonitor({
+      metaStore: fakeMetaStore,
+      fetchFn: async (url, init) => {
+        fallbackHeaders.push(Object.keys(init.headers).find((k) => k.endsWith('csrf-token')));
+        if (init.headers['x-antigravity-csrf-token']) {
+          return { ok: false, status: 401, json: async () => ({}) };
+        }
+        return mockFetch(url, init);
+      },
+      minRefreshMs: 0,
+    });
+    const fallbackSnap = await fallbackMonitor.getSnapshot({ force: true });
+    assert.ok(fallbackSnap, '401 on new header should transparently fall back once to legacy x-codeium-csrf-token');
+    assert.ok(fallbackHeaders.includes('x-antigravity-csrf-token'));
+    assert.ok(fallbackHeaders.includes('x-codeium-csrf-token'));
+  } finally {
+    if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    if (prevCsrf !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+  }
+});
+
+test('BridgeServer ConversationService endpoints (/rename, /pin, /archive, DELETE), tombstones, honest 501 /settings applyNow, and lightweight task_progress events work end-to-end', async (t) => {
+  const { ConversationService } = await import('../src/conversation-service.mjs');
+  const sandbox = mkdtempSync(join(tmpdir(), 'agz-conv-mgmt-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const appData = join(sandbox, 'antigravity');
+  const convId = 'f1111111-2222-3333-4444-555555555555';
+  const convDir = join(appData, 'brain', convId);
+  const logDir = join(convDir, '.system_generated', 'logs');
+  mkdirSync(join(appData, 'annotations'), { recursive: true });
+  mkdirSync(join(convDir, '.user_uploaded'), { recursive: true });
+  mkdirSync(logDir, { recursive: true });
+  writeFileSync(join(convDir, '.user_uploaded', 'note.txt'), 'hello attachment', 'utf-8');
+  writeFileSync(
+    join(appData, 'annotations', `${convId}.pbtxt`),
+    'title:"Initial Title" last_user_view_time:{seconds:1795315800}\n',
+    'utf-8'
+  );
+  writeFileSync(
+    join(logDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-11-30T04:00:00Z', content: '查一下量子纠缠' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-30T04:00:05Z', model: 'gemini-4-neon-xhigh', content: '测试回复内容' }),
+    ].join('\n') + '\n',
+    'utf-8'
+  );
+
+  const remoteState = { title: 'Initial Title', pinned: false, archived: false, deleted: false };
+  const rpcCalls = [];
+  const mockLsFetch = async (url, init) => {
+    const method = url.split('/').pop();
+    const payload = JSON.parse(init.body || '{}');
+    rpcCalls.push({ method, payload, csrf: init.headers['x-antigravity-csrf-token'] });
+    if (method === 'UpdateConversation') {
+      Object.assign(remoteState, payload.annotations || {});
+      return { ok: true, status: 200, json: async () => ({ conversation: { id: payload.conversationId, annotations: { ...remoteState } } }) };
+    }
+    if (method === 'DeleteConversation') {
+      remoteState.deleted = true;
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    if (method === 'GetConversation') {
+      if (remoteState.deleted) return { ok: false, status: 404, json: async () => ({ code: 'not_found' }) };
+      return { ok: true, status: 200, json: async () => ({ conversation: { id: payload.conversationId, annotations: { ...remoteState } } }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const metaStore = new MetaStore({ stateDir: join(sandbox, 'state') });
+  metaStore.setLsEndpoint({ address: '127.0.0.1:54342', csrf: 'conv-csrf' });
+  metaStore.setConversationFlagged(convId, true, '记得跟进');
+  const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+  const convService = new ConversationService({ metaStore, fetchFn: mockLsFetch });
+  const bridge = new BridgeServer({
+    port: 0,
+    host: '127.0.0.1',
+    metaStore,
+    brainScanner: scanner,
+    agentController: new AgentController({ agentApiPath: 'mock-agentapi', execFn: async () => ({ stdout: '{}' }) }),
+    quotaMonitor: { getSnapshot: async () => null, getModelCatalog: () => null },
+    conversationService: convService,
+    pollIntervalMs: 60_000,
+  });
+  await bridge.start();
+  t.after(() => bridge.stop());
+
+  const base = `http://127.0.0.1:${bridge.getBoundPort()}`;
+  const headers = { Authorization: `Bearer ${metaStore.getToken()}`, 'Content-Type': 'application/json' };
+
+  // 1. Bootstrap advertises conversationManagement capability
+  const boot = await (await fetch(`${base}/api/v1/bootstrap`, { headers })).json();
+  assert.equal(boot.capabilities.conversationManagement, true);
+
+  // 2. Rename updates immediately even while annotations/*.pbtxt is still stale
+  const renameRes = await fetch(`${base}/api/v1/conversations/${convId}/rename`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ title: '原生同步新标题' }),
+  });
+  assert.equal(renameRes.status, 200);
+  const detAfterRename = await (await fetch(`${base}/api/v1/conversations/${convId}`, { headers })).json();
+  assert.equal(detAfterRename.detail.title, '原生同步新标题');
+
+  // 3. Pin validates strict boolean and updates immediately
+  const badPin = await fetch(`${base}/api/v1/conversations/${convId}/pin`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ pinned: 'yes' }),
+  });
+  assert.equal(badPin.status, 400);
+  const okPin = await fetch(`${base}/api/v1/conversations/${convId}/pin`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ pinned: true }),
+  });
+  assert.equal(okPin.status, 200);
+  assert.equal((await (await fetch(`${base}/api/v1/conversations/${convId}`, { headers })).json()).detail.pinned, true);
+
+  // 4. Archive moves atomically to archivedConversations while preserving Levity flag & flagNote
+  const archRes = await fetch(`${base}/api/v1/conversations/${convId}/archive`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ archived: true }),
+  });
+  assert.equal(archRes.status, 200);
+  const bootAfterArch = await (await fetch(`${base}/api/v1/bootstrap`, { headers })).json();
+  assert.equal(bootAfterArch.workspaces.flatMap((w) => w.conversations).some((c) => c.id === convId), false);
+  const archivedConv = bootAfterArch.archivedConversations.find((c) => c.id === convId);
+  assert.ok(archivedConv, 'Conversation must appear in archivedConversations');
+  assert.equal(archivedConv.flagged, true, 'Archiving must preserve Levity flag');
+  assert.equal(archivedConv.flagNote, '记得跟进', 'Archiving must preserve Levity flagNote');
+
+  // 5. /settings applyNow returns honest 501 instead of fake success
+  const switchRes = await fetch(`${base}/api/v1/conversations/${convId}/settings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ model: 'claude-opus-5-5-high', applyNow: true }),
+  });
+  assert.equal(switchRes.status, 501);
+  assert.equal(metaStore.getConversationMeta(convId)?.desiredModel, undefined, 'Failed applyNow must not persist desiredModel');
+
+  // 6. DELETE permanently tombstones across detail, search, uploads, and emits conversation_deleted
+  bridge.ringBuffer.length = 0;
+  const delRes = await fetch(`${base}/api/v1/conversations/${convId}`, { method: 'DELETE', headers });
+  assert.equal(delRes.status, 200);
+  assert.ok(bridge.ringBuffer.some((e) => e.type === 'conversation_deleted' && e.conversationId === convId));
+  assert.equal((await fetch(`${base}/api/v1/conversations/${convId}`, { headers })).status, 404);
+  assert.equal((await fetch(`${base}/api/v1/conversations/${convId}/uploads/note.txt`, { headers })).status, 404);
+  assert.equal((await fetch(`${base}/api/v1/search?conversationId=${convId}&q=${encodeURIComponent('量子纠缠')}`, { headers })).status, 404);
+  const bootAfterDel = await (await fetch(`${base}/api/v1/bootstrap`, { headers })).json();
+  assert.equal(bootAfterDel.archivedConversations.some((c) => c.id === convId), false);
+  assert.equal(bootAfterDel.workspaces.flatMap((w) => w.conversations).some((c) => c.id === convId), false);
+});
+
+test('BridgeServer emits lightweight task_progress instead of full detail/workspace storms when only focus changes', async (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'agz-progress-ws-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const appData = join(sandbox, 'antigravity');
+  const convId = 'a2222222-3333-4444-5555-666666666666';
+  const logDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+  mkdirSync(logDir, { recursive: true });
+  writeFileSync(
+    join(logDir, 'transcript_full.jsonl'),
+    JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-11-30T04:00:00Z', content: '跑一下构建' }) + '\n',
+    'utf-8'
+  );
+
+  const metaStore = new MetaStore({ stateDir: join(sandbox, 'state') });
+  const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+  const bridge = new BridgeServer({
+    port: 0,
+    host: '127.0.0.1',
+    metaStore,
+    brainScanner: scanner,
+    agentController: new AgentController({ agentApiPath: 'mock-agentapi', execFn: async () => ({ stdout: '{}' }) }),
+    quotaMonitor: { getSnapshot: async () => null, getModelCatalog: () => null },
+    pollIntervalMs: 60_000,
+  });
+  await bridge.start();
+  t.after(() => bridge.stop());
+
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PreToolUse',
+    toolName: 'update_focus',
+    toolInput: { focus: '第一阶段检查' },
+  });
+  await bridge.pollChanges();
+  bridge.ringBuffer.length = 0;
+
+  // Update ONLY focus text (PreToolUse + PostToolUse) — should emit lightweight `task_progress` and NOT full `conversation_updated` or `workspaces_updated`
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PreToolUse',
+    toolName: 'update_focus',
+    toolInput: { focus: '第二阶段构建' },
+  });
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PostToolUse',
+    toolName: 'update_focus',
+  });
+  await bridge.pollChanges();
+  const taskProgEv = bridge.ringBuffer.find((e) => e.type === 'task_progress' && e.conversationId === convId);
+  assert.ok(taskProgEv, 'Focus-only change must emit lightweight task_progress');
+  assert.equal(taskProgEv.activeFocus, '第二阶段构建');
+  assert.equal(bridge.ringBuffer.some((e) => e.type === 'conversation_updated'), false, 'Focus-only change must not rebroadcast full conversation_updated');
+  assert.equal(bridge.ringBuffer.some((e) => e.type === 'workspaces_updated'), false, 'Focus-only change must not rebroadcast full workspaces_updated');
+});
+
+test('ConversationService #enqueue never triggers unhandledRejection on 404, enforces AbortError readback, rejects plain HTTP 404 tombstones, and prefers rotated metaStore endpoint', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const convId = 'b1111111-2222-3333-4444-555555555555';
+    const metaStore = {
+      getLsEndpoint: () => ({ address: '127.0.0.1:42001', csrf: 'fresh-rotated-csrf' }),
+    };
+
+    // 1. 404 error must reject caller cleanly with ZERO unhandledRejection and leave queue usable
+    const seenUrls = [];
+    const seenCsrfs = [];
+    let mode = 'not_found';
+    const svc = new ConversationService({
+      metaStore,
+      fetchFn: async (url, init) => {
+        seenUrls.push(url);
+        seenCsrfs.push(init.headers['x-antigravity-csrf-token']);
+        if (mode === 'not_found') {
+          return {
+            ok: false,
+            status: 404,
+            text: async () => JSON.stringify({ code: 'not_found', message: 'gone' }),
+          };
+        }
+        if (mode === 'abort_body_then_readback_ok') {
+          if (url.endsWith('/UpdateConversation')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                throw err;
+              },
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ conversation: { annotations: { title: 'Real Readback' } } }),
+          };
+        }
+        if (mode === 'timeout_then_plain_404') {
+          if (url.endsWith('/DeleteConversation')) {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            throw err;
+          }
+          // Non-Connect plain 404 (e.g. route missing) must NOT confirm deletion!
+          return { ok: false, status: 404, text: async () => '404 page not found' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ conversation: { annotations: { title: 'Recovered' } } }),
+        };
+      },
+    });
+
+    await assert.rejects(
+      () => svc.deleteConversation(convId),
+      (err) => err instanceof ConversationServiceError && err.code === 'NOT_FOUND' && err.isConnectNotFound === true
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unhandled.length, 0, 'Queue tracking promise must NEVER emit unhandledRejection');
+    assert.equal(seenCsrfs[0], 'fresh-rotated-csrf', 'Fresh hook-persisted metaStore endpoint must take precedence');
+
+    // Subsequent queued mutation succeeds
+    mode = 'ok';
+    const okRes = await svc.updateAnnotations(convId, { title: 'Recovered' });
+    assert.equal(okRes.annotations.title, 'Recovered');
+
+    // 2. AbortError while reading 200 response body must trigger timeout readback, not fake success!
+    mode = 'abort_body_then_readback_ok';
+    await assert.rejects(
+      () => svc.updateAnnotations(convId, { title: 'Requested Uncommitted Title' }),
+      (err) => err instanceof ConversationServiceError && err.code === 'TIMEOUT'
+    );
+    const matchedReadback = await svc.updateAnnotations(convId, { title: 'Real Readback' });
+    assert.equal(matchedReadback.annotations.title, 'Real Readback');
+
+    // 3. Delete timeout + non-Connect plain HTTP 404 must NOT falsely confirm deletion
+    mode = 'timeout_then_plain_404';
+    await assert.rejects(
+      () => svc.deleteConversation(convId),
+      (err) => err instanceof ConversationServiceError && err.code === 'TIMEOUT'
+    );
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('parseDynamicModelCatalog excludes disabled configs and resolves alias defaultOverrideModelConfig', () => {
+  const catalog = parseDynamicModelCatalog({
+    defaultOverrideModelConfig: { modelOrAlias: { alias: 'MODEL_ALIAS_NEON_HIGH' } },
+    clientModelConfigs: [
+      {
+        label: 'Disabled Model (High)',
+        modelId: 'disabled-model-high',
+        disabled: true,
+        modelOrAlias: { model: 'DISABLED_PLACEHOLDER' },
+      },
+      {
+        label: 'Gemini 4 Neon (High)',
+        modelId: 'gemini-4-neon-high',
+        tagTitle: 'New',
+        modelOrAlias: { alias: 'MODEL_ALIAS_NEON_HIGH' },
+      },
+    ],
+  });
+  assert.ok(catalog);
+  assert.equal(catalog.modelFamilies.length, 1);
+  assert.equal(catalog.modelFamilies[0].familyId, 'gemini-4-neon');
+  assert.equal(catalog.defaultModelId, 'gemini-4-neon-high');
+});
+
+test('BrainScanner rolls back failed update_steps PostToolUse, expires live steps on Stop, and keeps authoritative PLANNER_RESPONSE.model over repeated hook.modelName', async (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'agz-codex-p1-scanner-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const appData = join(sandbox, 'antigravity');
+  const convId = 'c1111111-2222-3333-4444-555555555555';
+  const logDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+  mkdirSync(logDir, { recursive: true });
+  writeFileSync(
+    join(logDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-11-30T05:00:00Z', content: 'Test turn' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-30T05:00:02Z', model: 'claude-opus-5-5-high', response: 'Done' }),
+    ].join('\n') + '\n',
+    'utf-8'
+  );
+
+  const metaStore = new MetaStore({ stateDir: join(sandbox, 'state') });
+  const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+
+  // Failed update_steps PostToolUse rolls back cleanly
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PreToolUse',
+    toolName: 'update_steps',
+    toolInput: { steps: [{ title: 'Should rollback', status: 'in_progress' }] },
+    modelName: 'gemini-4-carbon-high',
+  });
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PostToolUse',
+    toolName: 'update_steps',
+    error: 'Validation failed',
+    modelName: 'gemini-4-carbon-high',
+  });
+  let detail = await scanner.getConversationDetail(convId);
+  assert.deepEqual(detail.taskSteps, [], 'Failed PostToolUse update_steps must be rolled back');
+
+  // Repeated unchanged hook.modelName must not override authoritative PLANNER_RESPONSE.model
+  assert.equal(detail.currentModelId, 'claude-opus-5-5-high');
+
+  // Successful update_steps followed by Stop must expire live override so next USER_INPUT starts empty
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PreToolUse',
+    toolName: 'update_steps',
+    toolInput: { steps: [{ title: 'Old turn step', status: 'done' }] },
+  });
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'Stop',
+    continuationActive: false,
+  });
+  detail = await scanner.getConversationDetail(convId);
+  assert.deepEqual(detail.taskSteps, [], 'Stop must expire liveProgress override so old steps do not bleed into next turn');
+});
+
+test('BridgeServer emits conversation_deleted on desktop deletion and workspaces_updated on mobile deletion', async (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'agz-codex-p1-del-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const appData = join(sandbox, 'antigravity');
+  const convDesktop = 'd1111111-2222-3333-4444-555555555555';
+  const convMobile = 'd2222222-3333-4444-5555-666666666666';
+  for (const cid of [convDesktop, convMobile]) {
+    const logDir = join(appData, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, 'transcript_full.jsonl'),
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-11-30T05:10:00Z', content: `Hi ${cid}` }) + '\n',
+      'utf-8'
+    );
+  }
+
+  const metaStore = new MetaStore({ stateDir: join(sandbox, 'state') });
+  metaStore.setLsEndpoint('127.0.0.1:42009', 'tok-del');
+  const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+  const convService = new ConversationService({
+    metaStore,
+    fetchFn: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+  });
+  const bridge = new BridgeServer({
+    port: 0,
+    host: '127.0.0.1',
+    metaStore,
+    brainScanner: scanner,
+    agentController: new AgentController({ agentApiPath: 'mock-agentapi', execFn: async () => ({ stdout: '{}' }) }),
+    quotaMonitor: { getSnapshot: async () => null, getModelCatalog: () => null },
+    conversationService: convService,
+    pollIntervalMs: 60_000,
+  });
+  await bridge.start();
+  t.after(() => bridge.stop());
+  const port = bridge.getBoundPort();
+  const token = metaStore.getToken();
+
+  await bridge.pollChanges();
+  bridge.ringBuffer.length = 0;
+
+  // 1. Desktop deletes convDesktop directly from disk -> poll emits conversation_deleted + workspaces_updated
+  rmSync(join(appData, 'brain', convDesktop), { recursive: true, force: true });
+  await bridge.pollChanges();
+  assert.ok(bridge.ringBuffer.some((e) => e.type === 'conversation_deleted' && e.conversationId === convDesktop));
+  assert.ok(bridge.ringBuffer.some((e) => e.type === 'workspaces_updated'));
+
+  // 2. Mobile deletes convMobile via DELETE route -> emits BOTH conversation_deleted (once) AND workspaces_updated
+  bridge.ringBuffer.length = 0;
+  const delRes = await fetch(`http://127.0.0.1:${port}/api/v1/conversations/${convMobile}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(delRes.status, 200);
+  const delEvents = bridge.ringBuffer.filter((e) => e.type === 'conversation_deleted' && e.conversationId === convMobile);
+  assert.equal(delEvents.length, 1, 'Mobile delete must emit exactly one conversation_deleted event');
+  assert.ok(bridge.ringBuffer.some((e) => e.type === 'workspaces_updated'), 'Mobile delete must also broadcast workspaces_updated for legacy clients');
 });

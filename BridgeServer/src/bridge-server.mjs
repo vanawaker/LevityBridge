@@ -15,6 +15,7 @@ import { gzipSync } from 'node:zlib';
 import { ApnsPusher } from './apns-pusher.mjs';
 import { LEAKED_ASSISTANT_PREVIEW_FALLBACK, sanitizeAssistantLeakedTail } from './brain-scanner.mjs';
 import { BridgeUpdater } from './bridge-updater.mjs';
+import { ConversationService, ConversationServiceError } from './conversation-service.mjs';
 import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
 import { MODEL_FAMILIES } from './model-catalog.mjs';
 import { generateQrSvg } from './qr-svg.mjs';
@@ -144,9 +145,9 @@ function fingerprintSummary(conv) {
     conv.messageCount,
     conv.artifactCount,
     conv.runState,
-    conv.activityDetail,
     conv.title,
     conv.pinned ? '1' : '0',
+    conv.archived ? '1' : '0',
     conv.flagged ? '1' : '0',
     conv.flagNote || '',
     conv.hasUnread ? '1' : '0',
@@ -159,6 +160,10 @@ function fingerprintSummary(conv) {
     interactFp,
     subFp,
   ].join('|');
+}
+
+function fingerprintProgress(conv) {
+  return `${conv.activityDetail || ''}|${conv.activeFocus || ''}|${conv.progressRevision || ''}`;
 }
 
 export function discoverNetworkAddresses(port) {
@@ -206,6 +211,7 @@ export class BridgeServer {
     agentController,
     apnsPusher = null,
     quotaMonitor = null,
+    conversationService = null,
     pollIntervalMs = 750,
     bridgeUpdater = null,
     onRequestRestart = null,
@@ -222,6 +228,10 @@ export class BridgeServer {
     }
     this.apnsPusher = apnsPusher || new ApnsPusher({ metaStore });
     this.quotaMonitor = quotaMonitor || new QuotaMonitor({ metaStore });
+    this.conversationService = conversationService || new ConversationService({ metaStore });
+    if (this.brainScanner) {
+      this.brainScanner.modelCatalogProvider = () => this.quotaMonitor?.getModelCatalog?.() ?? null;
+    }
     this.pollIntervalMs = pollIntervalMs;
     this.bridgeUpdater = bridgeUpdater ?? new BridgeUpdater({ onRequestRestart });
     this.onRequestRestart = onRequestRestart ?? this.bridgeUpdater.onRequestRestart;
@@ -233,8 +243,12 @@ export class BridgeServer {
     this.ringBuffer = [];
     this.wsClients = new Set();
     this.convFingerprints = new Map();
+    this.progressFingerprints = new Map();
+    this.archivedIds = new Set();
+    this.emittedDeletedIds = new Set();
     this.lastArchivedFingerprint = null;
     this.lastQuotaFingerprint = '';
+    this.lastModelCatalogRevision = '';
     this.lastUnreadCount = 0;
     this.notifiedInteractions = new Set();
     this.httpServer = null;
@@ -255,7 +269,14 @@ export class BridgeServer {
     return {
       version: updateInfo.currentVersion,
       protocolVersion: 2,
-      capabilities: ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search'],
+      capabilities: [
+        'inline_images',
+        'bridge_update_check',
+        'self_update',
+        'workspace_browser',
+        'message_search',
+        'conversation_management',
+      ],
       instanceId: this.instanceId,
       updateInfo,
     };
@@ -425,16 +446,20 @@ export class BridgeServer {
       this.lastUnreadCount = typeof scan.unreadCount === 'number' ? scan.unreadCount : 0;
       let listChanged = false;
       const seenIds = new Set();
+      const archivedList = scan.archivedConversations || [];
 
       for (const ws of scan.workspaces) {
         for (const conv of ws.conversations) {
           seenIds.add(conv.id);
           const fp = fingerprintSummary(conv);
+          const progFp = fingerprintProgress(conv);
           const prevFp = this.convFingerprints.get(conv.id);
+          const prevProgFp = this.progressFingerprints.get(conv.id);
           const isInitialBoot = this.seq === 0 && prevFp === undefined;
 
           if (prevFp === undefined) {
             this.convFingerprints.set(conv.id, fp);
+            this.progressFingerprints.set(conv.id, progFp);
             if (!isInitialBoot) {
               listChanged = true;
               const detail = await this.brainScanner.getConversationDetail(conv.id);
@@ -447,6 +472,7 @@ export class BridgeServer {
             }
           } else if (prevFp !== fp) {
             this.convFingerprints.set(conv.id, fp);
+            this.progressFingerprints.set(conv.id, progFp);
             listChanged = true;
             const detail = await this.brainScanner.getConversationDetail(conv.id);
             this.emitEvent('conversation_updated', {
@@ -454,6 +480,19 @@ export class BridgeServer {
               summary: conv,
               detail: detail ? this.#stripPrivateDetail(detail, { supportsInlineImages: true }) : null,
               _legacyDetail: detail ? this.#stripPrivateDetail(detail, { supportsInlineImages: false }) : null,
+            });
+          } else if (prevProgFp !== progFp) {
+            // Emit lightweight task_progress event without re-reading 30-item detail or broadcasting workspaces!
+            this.progressFingerprints.set(conv.id, progFp);
+            const cachedSteps = this.brainScanner.getCachedTaskSteps
+              ? this.brainScanner.getCachedTaskSteps(conv.id)
+              : [];
+            this.emitEvent('task_progress', {
+              conversationId: conv.id,
+              activityDetail: conv.activityDetail || '',
+              activeFocus: conv.activeFocus || null,
+              taskSteps: cachedSteps,
+              progressRevision: conv.progressRevision || '',
             });
           }
 
@@ -478,17 +517,77 @@ export class BridgeServer {
         }
       }
 
+      const archivedIdSet = new Set();
+      // Also surface pending interactions & live progress on running archived conversations (while keeping normal Stop silent).
+      for (const conv of archivedList) {
+        archivedIdSet.add(conv.id);
+        const progFp = fingerprintProgress(conv);
+        const prevProgFp = this.progressFingerprints.get(conv.id);
+        if (prevProgFp !== undefined && prevProgFp !== progFp) {
+          this.progressFingerprints.set(conv.id, progFp);
+          const cachedSteps = this.brainScanner.getCachedTaskSteps
+            ? this.brainScanner.getCachedTaskSteps(conv.id)
+            : [];
+          this.emitEvent('task_progress', {
+            conversationId: conv.id,
+            activityDetail: conv.activityDetail || '',
+            activeFocus: conv.activeFocus || null,
+            taskSteps: cachedSteps,
+            progressRevision: conv.progressRevision || '',
+          });
+        } else if (prevProgFp === undefined) {
+          this.progressFingerprints.set(conv.id, progFp);
+        }
+        if (this.seq > 0 && !conv.isSubagent && conv.pendingInteraction) {
+          const key = `${conv.id}:${conv.pendingInteraction.kind}:${conv.pendingInteraction.id}`;
+          if (!this.notifiedInteractions.has(key)) {
+            this.notifiedInteractions.add(key);
+            const subParts = [];
+            if (conv.title && conv.title !== 'Antigravity' && conv.title !== 'Levity') subParts.push(conv.title);
+            if (conv.pendingInteraction.title) subParts.push(conv.pendingInteraction.title);
+            void this.#dispatchAlert({
+              conversationId: conv.id,
+              title: 'Levity',
+              subtitle: subParts.join(' · '),
+              body: conv.pendingInteraction.prompt,
+              kind: 'action_required',
+              eventKey: key,
+            });
+          }
+        }
+      }
+
       // Detect conversations archived, unarchived, or deleted on Desktop so mobile updates live
       for (const oldId of [...this.convFingerprints.keys()]) {
         if (!seenIds.has(oldId)) {
           this.convFingerprints.delete(oldId);
           listChanged = true;
+          if (!archivedIdSet.has(oldId)) {
+            this.progressFingerprints.delete(oldId);
+            this.searchIndex.invalidateConversation(oldId);
+            if (!this.emittedDeletedIds.delete(oldId)) {
+              this.emitEvent('conversation_deleted', { conversationId: oldId });
+            }
+          }
         }
       }
+      for (const oldArchivedId of [...this.archivedIds]) {
+        if (!archivedIdSet.has(oldArchivedId) && !seenIds.has(oldArchivedId)) {
+          this.progressFingerprints.delete(oldArchivedId);
+          this.searchIndex.invalidateConversation(oldArchivedId);
+          listChanged = true;
+          if (!this.emittedDeletedIds.delete(oldArchivedId)) {
+            this.emitEvent('conversation_deleted', { conversationId: oldArchivedId });
+          }
+        }
+      }
+      this.archivedIds = archivedIdSet;
 
-      const archivedList = scan.archivedConversations || [];
       const archivedFp = archivedList
-        .map((c) => `${c.id}:${c.title}:${c.updatedMs}:${c.lastPreview}:${c.flagged ? '1' : '0'}:${c.flagNote || ''}`)
+        .map((c) => {
+          const intFp = c.pendingInteraction ? `${c.pendingInteraction.kind}:${c.pendingInteraction.id}` : '';
+          return `${c.id}:${c.title}:${c.pinned ? '1' : '0'}:${c.runState}:${c.updatedMs}:${c.lastPreview}:${c.flagged ? '1' : '0'}:${c.flagNote || ''}:${intFp}`;
+        })
         .join('|');
       if (this.lastArchivedFingerprint !== null && this.lastArchivedFingerprint !== archivedFp) {
         listChanged = true;
@@ -514,6 +613,18 @@ export class BridgeServer {
           this.emitEvent('quota_updated', { quota });
         }
         this.lastQuotaFingerprint = qFp;
+      }
+
+      const catalog = this.quotaMonitor?.getModelCatalog?.() ?? null;
+      if (catalog?.revision) {
+        if (this.lastModelCatalogRevision && this.lastModelCatalogRevision !== catalog.revision) {
+          this.emitEvent('model_catalog_updated', {
+            modelFamilies: catalog.modelFamilies,
+            defaultModelId: catalog.defaultModelId,
+            revision: catalog.revision,
+          });
+        }
+        this.lastModelCatalogRevision = catalog.revision;
       }
     } catch (err) {
       console.error('[AntigravityZ] pollChanges error:', err?.message || err);
@@ -955,13 +1066,20 @@ export class BridgeServer {
           }
         }
         const quota = await this.quotaMonitor.getSnapshot();
+        const catalog = this.quotaMonitor?.getModelCatalog?.() ?? null;
         this.#sendJson(res, 200, {
           server: this.getPublicStatus(),
-          capabilities: { workspaceBrowser: true, messageSearch: true },
+          capabilities: {
+            workspaceBrowser: true,
+            messageSearch: true,
+            conversationManagement: this.conversationService.isAvailable(),
+          },
           workspaces: scan.workspaces,
           archivedConversations: scan.archivedConversations || [],
           knownProjects: scan.knownProjects,
-          modelFamilies: MODEL_FAMILIES,
+          modelFamilies: catalog?.modelFamilies || MODEL_FAMILIES,
+          defaultModelId: catalog?.defaultModelId || null,
+          modelCatalogRevision: catalog?.revision || null,
           quota,
           currentSeq: this.seq,
         }, req);
@@ -1177,6 +1295,10 @@ export class BridgeServer {
         }
         const supportsInlineImages = this.#clientSupportsInlineImages(req, parsedUrl);
         const quota = await this.quotaMonitor.getSnapshot();
+        if (this.brainScanner.isConversationDeletedOrKilled?.(convId)) {
+          this.#sendJson(res, 404, { error: '未找到该会话' }, req);
+          return;
+        }
         this.#sendJson(res, 200, {
           detail: this.#stripPrivateDetail(detail, { limit, supportsInlineImages, includeItemId, includeStep }),
           quota,
@@ -1278,17 +1400,13 @@ export class BridgeServer {
       if (req.method === 'POST' && settingsMatch) {
         const convId = settingsMatch[1];
         const body = await this.#readJsonBody(req);
+        if (body.applyNow && body.model && body.model !== 'inherit') {
+          await this.agentController.switchConversationModel(convId, body.model);
+        }
         const updatedMeta = this.metaStore.setConversationSettings(convId, {
           model: body.model,
           mode: body.mode,
         });
-        if (body.applyNow && body.model && body.model !== 'inherit') {
-          await this.agentController.switchConversationModel(convId, body.model);
-          this.brainScanner.recordHookEvent({
-            conversationId: convId,
-            hookEventName: 'PreInvocation',
-          });
-        }
         await this.pollChanges();
         const detail = await this.brainScanner.getConversationDetail(convId);
         const supportsInlineImages = this.#clientSupportsInlineImages(req, parsedUrl);
@@ -1306,13 +1424,83 @@ export class BridgeServer {
         return;
       }
 
-      // Desktop official `agentapi` does not expose a conversation rename API;
-      // never create desynchronized mobile-only fake titles.
+      // Native bidirectional conversation management via official Antigravity v2.35.0+ ConversationService
       const renameMatch = /^\/api\/v1\/conversations\/([0-9a-zA-Z_-]{6,64})\/rename$/.exec(pathname);
       if (req.method === 'POST' && renameMatch) {
-        this.#sendJson(res, 501, {
-          error: '桌面端官方插件接口暂不支持远程重命名，请在 Antigravity 桌面端修改会话标题',
-        });
+        const convId = renameMatch[1];
+        const body = await this.#readJsonBody(req);
+        const title = String(body.title ?? '').trim();
+        const result = await this.conversationService.updateAnnotations(convId, { title });
+        const confirmedTitle = result.annotations?.title || title;
+        this.brainScanner.recordConfirmedAnnotationOverride(convId, { title: confirmedTitle });
+        await this.pollChanges();
+        this.#sendJson(res, 200, {
+          ok: true,
+          conversationId: convId,
+          title: confirmedTitle,
+          currentSeq: this.seq,
+        }, req);
+        return;
+      }
+
+      const pinMatch = /^\/api\/v1\/conversations\/([0-9a-zA-Z_-]{6,64})\/pin$/.exec(pathname);
+      if (req.method === 'POST' && pinMatch) {
+        const convId = pinMatch[1];
+        const body = await this.#readJsonBody(req);
+        if (typeof body.pinned !== 'boolean') {
+          this.#sendJson(res, 400, { error: 'pinned 必须为布尔值' }, req);
+          return;
+        }
+        const result = await this.conversationService.updateAnnotations(convId, { pinned: body.pinned });
+        const confirmedPinned = typeof result.annotations?.pinned === 'boolean' ? result.annotations.pinned : body.pinned;
+        this.brainScanner.recordConfirmedAnnotationOverride(convId, { pinned: confirmedPinned });
+        await this.pollChanges();
+        this.#sendJson(res, 200, {
+          ok: true,
+          conversationId: convId,
+          pinned: confirmedPinned,
+          currentSeq: this.seq,
+        }, req);
+        return;
+      }
+
+      const archiveMatch = /^\/api\/v1\/conversations\/([0-9a-zA-Z_-]{6,64})\/archive$/.exec(pathname);
+      if (req.method === 'POST' && archiveMatch) {
+        const convId = archiveMatch[1];
+        const body = await this.#readJsonBody(req);
+        if (typeof body.archived !== 'boolean') {
+          this.#sendJson(res, 400, { error: 'archived 必须为布尔值' }, req);
+          return;
+        }
+        const result = await this.conversationService.updateAnnotations(convId, { archived: body.archived });
+        const confirmedArchived = typeof result.annotations?.archived === 'boolean' ? result.annotations.archived : body.archived;
+        this.brainScanner.recordConfirmedAnnotationOverride(convId, { archived: confirmedArchived });
+        await this.pollChanges();
+        this.#sendJson(res, 200, {
+          ok: true,
+          conversationId: convId,
+          archived: confirmedArchived,
+          currentSeq: this.seq,
+        }, req);
+        return;
+      }
+
+      const deleteConvMatch = /^\/api\/v1\/conversations\/([0-9a-zA-Z_-]{6,64})$/.exec(pathname);
+      if (req.method === 'DELETE' && deleteConvMatch) {
+        const convId = deleteConvMatch[1];
+        await this.conversationService.deleteConversation(convId);
+        this.brainScanner.markConversationDeleted(convId);
+        this.searchIndex.invalidateConversation(convId);
+        this.emittedDeletedIds.add(convId);
+        this.emitEvent('conversation_deleted', { conversationId: convId });
+        await this.pollChanges();
+        this.emittedDeletedIds.delete(convId);
+        this.#sendJson(res, 200, {
+          ok: true,
+          conversationId: convId,
+          deleted: true,
+          currentSeq: this.seq,
+        }, req);
         return;
       }
 
@@ -1403,9 +1591,17 @@ export class BridgeServer {
 
       this.#sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
-      this.#sendJson(res, err instanceof WorkspaceError ? err.status : 400, {
+      const status =
+        err instanceof WorkspaceError
+          ? err.status
+          : err instanceof ConversationServiceError
+            ? err.statusCode
+            : (typeof err?.statusCode === 'number' ? err.statusCode : 400);
+      this.#sendJson(res, status, {
         error: err?.message || 'Internal Server Error',
-        ...(err instanceof WorkspaceError ? { code: err.code } : {}),
+        ...(err instanceof WorkspaceError || err instanceof ConversationServiceError || err?.code
+          ? { code: err.code }
+          : {}),
       });
     }
   }

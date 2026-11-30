@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,9 +10,60 @@ const repoRoot = path.resolve(scriptDir, '..');
 const pluginDir =
   process.env.LEVITY_PLUGIN_DIR ||
   path.join(os.homedir(), '.gemini', 'config', 'plugins', 'levity-bridge');
-const nodeBin = process.execPath;
 const hookRelayPath = path.join(repoRoot, 'scripts', 'hook-relay.mjs');
 const sidecarEntryPath = path.join(repoRoot, 'BridgeServer', 'src', 'sidecar-entry.mjs');
+
+function shellQuote(arg) {
+  return `'${String(arg).replace(/'/g, `'\\''`)}'`;
+}
+
+function isCompatibleNode(candidatePath) {
+  if (!candidatePath || !fs.existsSync(candidatePath)) return false;
+  try {
+    fs.accessSync(candidatePath, fs.constants.X_OK);
+    const out = execFileSync(
+      candidatePath,
+      [
+        '-e',
+        "import('node:sqlite').then(() => { const [maj, min] = process.versions.node.split('.').map(Number); if (maj > 22 || (maj === 22 && min >= 13)) process.stdout.write('OK'); else process.exit(2); }).catch(() => process.exit(3));",
+      ],
+      { encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    return out.trim() === 'OK';
+  } catch {
+    return false;
+  }
+}
+
+export function resolveStableNodeBin() {
+  const candidates = [];
+  if (process.env.LEVITY_NODE_BIN) candidates.push(process.env.LEVITY_NODE_BIN);
+  const cellarMatch = /^(\/opt\/homebrew|\/usr\/local)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(process.execPath);
+  if (cellarMatch) {
+    candidates.push(`${cellarMatch[1]}/opt/${cellarMatch[2]}/bin/node`);
+  }
+  candidates.push(
+    '/opt/homebrew/opt/node@24/bin/node',
+    '/opt/homebrew/opt/node/bin/node',
+    '/opt/homebrew/bin/node',
+    '/usr/local/opt/node@24/bin/node',
+    '/usr/local/opt/node/bin/node',
+    '/usr/local/bin/node',
+    process.execPath
+  );
+
+  const seen = new Set();
+  for (const cand of candidates) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
+    if (isCompatibleNode(cand)) return cand;
+  }
+  throw new Error(
+    `No compatible Node.js (>= 22.13 with node:sqlite) found. Tried: ${[...seen].join(', ')}. Set LEVITY_NODE_BIN to a Node 24+ binary.`
+  );
+}
+
+const nodeBin = resolveStableNodeBin();
 
 fs.mkdirSync(path.join(pluginDir, 'assets'), { recursive: true });
 fs.mkdirSync(path.join(pluginDir, 'sidecars', 'bridge'), { recursive: true });
@@ -40,7 +92,7 @@ const pluginManifest = {
   ],
 };
 
-const hookCommand = `${nodeBin} ${hookRelayPath}`;
+const hookCommand = `${shellQuote(nodeBin)} ${shellQuote(hookRelayPath)}`;
 const hooksManifest = {
   'levity-bridge-telemetry': {
     enabled: true,

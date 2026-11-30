@@ -1,10 +1,24 @@
 /**
- * ModelCatalog — Authoritative Antigravity 2.0 Model & Thinking Effort catalog,
- * plus bidirectional lookup for Desktop `<USER_SETTINGS_CHANGE>` display names
- * and `swarm` / `agentapi` model identifiers.
+ * ModelCatalog — Antigravity 2.0 Model & Thinking Effort catalog.
+ * Combines live dynamic `GetUserStatus.cascadeModelConfigData` parsing with a
+ * static offline fallback, plus bidirectional lookup for transcript `step.model`,
+ * `<USER_SETTINGS_CHANGE>` display names, and model tier aliases.
  */
+import { createHash } from 'node:crypto';
 
 export const MODEL_FAMILIES = [
+  {
+    familyId: 'gemini-4-neon',
+    familyName: 'Gemini 4 Neon',
+    shortFamily: 'Neon',
+    provider: 'google',
+    variants: [
+      { id: 'gemini-4-neon-low', thinking: 'low', thinkingLabel: 'Low', displayName: 'Gemini 4 Neon (Low)', shortLabel: 'Neon · Low' },
+      { id: 'gemini-4-neon-medium', thinking: 'medium', thinkingLabel: 'Medium', displayName: 'Gemini 4 Neon (Medium)', shortLabel: 'Neon · Med' },
+      { id: 'gemini-4-neon-high', thinking: 'high', thinkingLabel: 'High', displayName: 'Gemini 4 Neon (High)', shortLabel: 'Neon · High' },
+      { id: 'gemini-4-neon-xhigh', thinking: 'xhigh', thinkingLabel: 'XHigh', displayName: 'Gemini 4 Neon (XHigh)', shortLabel: 'Neon · XHigh' },
+    ],
+  },
   {
     familyId: 'gemini-4-carbon',
     familyName: 'Gemini 4 Carbon',
@@ -29,18 +43,6 @@ export const MODEL_FAMILIES = [
     ],
   },
   {
-    familyId: 'gemini-4-neon',
-    familyName: 'Gemini 4 Neon',
-    shortFamily: 'Neon',
-    provider: 'google',
-    variants: [
-      { id: 'gemini-4-neon-low', thinking: 'low', thinkingLabel: 'Low', displayName: 'Gemini 4 Neon (Low)', shortLabel: 'Neon · Low' },
-      { id: 'gemini-4-neon-medium', thinking: 'medium', thinkingLabel: 'Medium', displayName: 'Gemini 4 Neon (Medium)', shortLabel: 'Neon · Med' },
-      { id: 'gemini-4-neon-high', thinking: 'high', thinkingLabel: 'High', displayName: 'Gemini 4 Neon (High)', shortLabel: 'Neon · High' },
-      { id: 'gemini-4-neon-xhigh', thinking: 'xhigh', thinkingLabel: 'XHigh', displayName: 'Gemini 4 Neon (XHigh)', shortLabel: 'Neon · XHigh' },
-    ],
-  },
-  {
     familyId: 'gemini-4-argon',
     familyName: 'Gemini 4 Argon',
     shortFamily: 'Argon',
@@ -52,6 +54,17 @@ export const MODEL_FAMILIES = [
     ],
   },
   {
+    familyId: 'orchestrator',
+    familyName: 'Orchestrator',
+    shortFamily: 'Orchestrator',
+    provider: 'google',
+    variants: [
+      { id: 'gemini-pro-orchestrator-neon', thinking: 'high', thinkingLabel: 'Neon', displayName: 'Orchestrator (Neon)', shortLabel: 'Orch · Neon' },
+      { id: 'gemini-pro-orchestrator', thinking: 'high', thinkingLabel: 'Carbon', displayName: 'Orchestrator (Carbon)', shortLabel: 'Orch · Carbon' },
+      { id: 'gemini-pro-orchestrator-argon', thinking: 'high', thinkingLabel: 'Argon', displayName: 'Orchestrator (Argon)', shortLabel: 'Orch · Argon' },
+    ],
+  },
+  {
     familyId: 'gemini-3.8-flash',
     familyName: 'Gemini 3.8 Flash',
     shortFamily: '3.8 Flash',
@@ -60,17 +73,6 @@ export const MODEL_FAMILIES = [
       { id: 'gemini-3.8-flash-low', thinking: 'low', thinkingLabel: 'Low', displayName: 'Gemini 3.8 Flash (Low)', shortLabel: 'Flash · Low' },
       { id: 'gemini-3.8-flash-medium', thinking: 'medium', thinkingLabel: 'Medium', displayName: 'Gemini 3.8 Flash (Medium)', shortLabel: 'Flash · Med' },
       { id: 'gemini-3.8-flash-high', thinking: 'high', thinkingLabel: 'High', displayName: 'Gemini 3.8 Flash (High)', shortLabel: 'Flash · High' },
-    ],
-  },
-  {
-    familyId: 'orchestrator',
-    familyName: 'Orchestrator',
-    shortFamily: 'Orchestrator',
-    provider: 'google',
-    variants: [
-      { id: 'gemini-pro-orchestrator', thinking: 'high', thinkingLabel: 'Carbon', displayName: 'Orchestrator (Carbon)', shortLabel: 'Orch · Carbon' },
-      { id: 'gemini-pro-orchestrator-neon', thinking: 'high', thinkingLabel: 'Neon', displayName: 'Orchestrator (Neon)', shortLabel: 'Orch · Neon' },
-      { id: 'gemini-pro-orchestrator-argon', thinking: 'high', thinkingLabel: 'Argon', displayName: 'Orchestrator (Argon)', shortLabel: 'Orch · Argon' },
     ],
   },
   {
@@ -123,16 +125,258 @@ for (const fam of MODEL_FAMILIES) {
   }
 }
 
-export function lookupModelInfo(raw) {
+function inferProvider(modelId, label) {
+  const s = `${modelId || ''} ${label || ''}`.toLowerCase();
+  if (s.includes('claude') || s.includes('opus') || s.includes('sonnet') || s.includes('haiku')) {
+    return 'anthropic';
+  }
+  if (s.includes('gpt') || s.includes('openai') || s.includes('oss')) {
+    return 'oss';
+  }
+  return 'google';
+}
+
+function shortenFamilyName(familyName) {
+  const clean = String(familyName || '').trim();
+  if (/^gemini\s+4\s+/i.test(clean)) return clean.replace(/^gemini\s+4\s+/i, '');
+  if (/^gemini\s+/i.test(clean)) return clean.replace(/^gemini\s+/i, '');
+  if (/^claude\s+/i.test(clean)) return clean.replace(/^claude\s+/i, '');
+  if (/^gpt-oss\b/i.test(clean)) return 'GPT-OSS';
+  if (/^orchestrator\b/i.test(clean)) return 'Orchestrator';
+  return clean.length > 14 ? clean.slice(0, 14) : clean;
+}
+
+function shortenThinkingLabel(thinkingLabel) {
+  const clean = String(thinkingLabel || '').trim();
+  if (/^medium$/i.test(clean)) return 'Med';
+  return clean || 'High';
+}
+
+function parseLabelParts(label) {
+  const clean = String(label || '').trim();
+  const paren = /^(.+?)\s*\(([^()]+)\)\s*$/.exec(clean);
+  if (paren) {
+    return {
+      familyName: paren[1].trim(),
+      thinkingLabel: paren[2].trim(),
+    };
+  }
+  return {
+    familyName: clean,
+    thinkingLabel: 'Default',
+  };
+}
+
+function slugifyFamily(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9.]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'custom';
+}
+
+const THINKING_ORDER = new Map([
+  ['low', 0],
+  ['medium', 1],
+  ['med', 1],
+  ['high', 2],
+  ['xhigh', 3],
+  ['neon', 0],
+  ['carbon', 1],
+  ['argon', 2],
+]);
+
+function thinkingSortRank(thinking) {
+  const key = String(thinking || '').toLowerCase();
+  return THINKING_ORDER.has(key) ? THINKING_ORDER.get(key) : 99;
+}
+
+export function computeModelCatalogRevision(modelFamilies, defaultModelId = null) {
+  const payload = JSON.stringify({
+    defaultModelId: defaultModelId || null,
+    families: (modelFamilies || []).map((f) => ({
+      id: f.familyId,
+      name: f.familyName,
+      provider: f.provider,
+      tag: f.tagTitle || null,
+      variants: (f.variants || []).map((v) => ({
+        id: v.id,
+        name: v.displayName,
+        tag: v.tagTitle || null,
+        desc: v.tagDescription || null,
+      })),
+    })),
+  });
+  return createHash('sha1').update(payload).digest('hex').slice(0, 12);
+}
+
+/**
+ * Parse live `cascadeModelConfigData` returned by Antigravity `GetUserStatus` /
+ * `GetCascadeModelConfigData` into Levity's `ModelFamilyOption[]` format.
+ * Preserves ALL selectable configs (even those without `quotaInfo`) and extracts
+ * official `tagTitle` (`New` / `Leaving Soon` / `Notice`), `tagDescription`,
+ * and `defaultModelId`.
+ */
+export function parseDynamicModelCatalog(cascadeModelConfigData) {
+  const configs = cascadeModelConfigData?.clientModelConfigs;
+  if (!Array.isArray(configs) || configs.length === 0) return null;
+
+  const groupedMeta =
+    cascadeModelConfigData?.groupedModels && typeof cascadeModelConfigData.groupedModels === 'object'
+      ? cascadeModelConfigData.groupedModels
+      : {};
+  const defaultRef = cascadeModelConfigData?.defaultOverrideModelConfig?.modelOrAlias || null;
+  const defaultModelRef = typeof defaultRef?.model === 'string' && defaultRef.model.trim() ? defaultRef.model.trim() : null;
+  const defaultAliasRef = typeof defaultRef?.alias === 'string' && defaultRef.alias.trim() ? defaultRef.alias.trim() : null;
+
+  const familyOrder = [];
+  const familyMap = new Map();
+  let defaultModelId = null;
+
+  for (const cfg of configs) {
+    if (cfg?.disabled === true) continue;
+    const label = String(cfg?.label || '').trim();
+    if (!label) continue;
+
+    const rawModelId = typeof cfg?.modelId === 'string' ? cfg.modelId.trim() : '';
+    const placeholderId = typeof cfg?.modelOrAlias?.model === 'string' ? cfg.modelOrAlias.model.trim() : '';
+    const aliasId = typeof cfg?.modelOrAlias?.alias === 'string' ? cfg.modelOrAlias.alias.trim() : '';
+    const staticById = rawModelId ? BY_ID.get(rawModelId.toLowerCase()) : null;
+    const staticByLabel = BY_DISPLAY_LOWER.get(label.toLowerCase()) || null;
+    const staticMatch = staticById || staticByLabel;
+
+    const resolvedId = rawModelId || staticMatch?.id || slugifyFamily(label);
+    if (!resolvedId) continue;
+
+    if (
+      (defaultModelRef && placeholderId && placeholderId === defaultModelRef) ||
+      (defaultAliasRef && ((aliasId && aliasId === defaultAliasRef) || resolvedId === defaultAliasRef || placeholderId === defaultAliasRef))
+    ) {
+      defaultModelId = resolvedId;
+    }
+
+    const parsedParts = parseLabelParts(label);
+    let familyId = staticMatch?.familyId || '';
+    let familyName = staticMatch?.familyName || parsedParts.familyName;
+    let shortFamily = staticMatch?.shortFamily || shortenFamilyName(familyName);
+    let thinkingLabel = staticMatch?.thinkingLabel || parsedParts.thinkingLabel;
+    let thinking = staticMatch?.thinking || thinkingLabel.toLowerCase();
+
+    if (!familyId) {
+      // Match against official `groupedModels` keys if present
+      for (const [gKey, gVal] of Object.entries(groupedMeta)) {
+        if (resolvedId === gKey || resolvedId.startsWith(`${gKey}-`)) {
+          familyId = gKey;
+          if (typeof gVal?.displayName === 'string' && gVal.displayName.trim()) {
+            familyName = gVal.displayName.trim();
+            shortFamily = shortenFamilyName(familyName);
+          }
+          break;
+        }
+      }
+      if (!familyId) {
+        familyId = slugifyFamily(familyName);
+      }
+    }
+
+    const provider = staticMatch?.provider || inferProvider(resolvedId, label);
+    const shortLabel =
+      staticMatch?.shortLabel ||
+      `${familyId === 'orchestrator' ? 'Orch' : shortFamily} · ${shortenThinkingLabel(thinkingLabel)}`;
+
+    const tagTitle = typeof cfg?.tagTitle === 'string' && cfg.tagTitle.trim() ? cfg.tagTitle.trim() : undefined;
+    const tagDescription =
+      typeof cfg?.tagDescription === 'string' && cfg.tagDescription.trim() ? cfg.tagDescription.trim() : undefined;
+
+    if (!familyMap.has(familyId)) {
+      const famObj = {
+        familyId,
+        familyName,
+        shortFamily,
+        provider,
+        ...(tagTitle ? { tagTitle } : {}),
+        ...(tagDescription ? { tagDescription } : {}),
+        variants: [],
+      };
+      familyMap.set(familyId, famObj);
+      familyOrder.push(familyId);
+    }
+
+    const family = familyMap.get(familyId);
+    if (family.variants.some((v) => v.id === resolvedId)) continue;
+    if (!family.tagTitle && tagTitle) family.tagTitle = tagTitle;
+    if (!family.tagDescription && tagDescription) family.tagDescription = tagDescription;
+
+    family.variants.push({
+      id: resolvedId,
+      thinking,
+      thinkingLabel,
+      displayName: label,
+      shortLabel,
+      ...(tagTitle ? { tagTitle } : {}),
+      ...(tagDescription ? { tagDescription } : {}),
+    });
+  }
+
+  const modelFamilies = [];
+  for (const fid of familyOrder) {
+    const fam = familyMap.get(fid);
+    if (!fam || fam.variants.length === 0) continue;
+    fam.variants.sort((a, b) => thinkingSortRank(a.thinking) - thinkingSortRank(b.thinking));
+    modelFamilies.push(fam);
+  }
+
+  if (modelFamilies.length === 0) return null;
+
+  if (!defaultModelId) {
+    const preferred =
+      modelFamilies.flatMap((f) => f.variants).find((v) => v.id === 'gemini-4-neon-high') ||
+      modelFamilies[0].variants[modelFamilies[0].variants.length - 1] ||
+      modelFamilies[0].variants[0];
+    defaultModelId = preferred?.id || null;
+  }
+
+  return {
+    modelFamilies,
+    defaultModelId,
+    revision: computeModelCatalogRevision(modelFamilies, defaultModelId),
+  };
+}
+
+export function lookupModelInfo(raw, dynamicFamilies = null, defaultModelId = null) {
   if (!raw || typeof raw !== 'string') return null;
   const clean = raw.trim().replace(/^["'`]+|["'`]+$/g, '');
   if (!clean || clean === 'inherit' || clean === 'default' || clean === 'None') return null;
   const lower = clean.toLowerCase();
+
+  if (Array.isArray(dynamicFamilies) && dynamicFamilies.length > 0) {
+    for (const fam of dynamicFamilies) {
+      for (const v of fam.variants || []) {
+        if (v.id.toLowerCase() === lower || v.displayName.toLowerCase() === lower) {
+          return {
+            ...v,
+            familyId: fam.familyId,
+            familyName: fam.familyName,
+            shortFamily: fam.shortFamily,
+            provider: fam.provider,
+          };
+        }
+      }
+    }
+  }
+
   if (BY_ID.has(lower)) return BY_ID.get(lower);
   if (BY_DISPLAY_LOWER.has(lower)) return BY_DISPLAY_LOWER.get(lower);
-  if (lower === 'pro') return BY_ID.get('gemini-4-carbon-high') || null;
+
+  if (lower === 'pro') {
+    if (defaultModelId) {
+      const fromDefault = lookupModelInfo(defaultModelId, dynamicFamilies, null);
+      if (fromDefault) return fromDefault;
+    }
+    return BY_ID.get('gemini-4-neon-high') || BY_ID.get('gemini-4-carbon-high') || null;
+  }
   if (lower === 'flash') return BY_ID.get('gemini-3.8-flash-high') || null;
   if (lower === 'flash_lite') return BY_ID.get('gemini-3.8-flash-low') || null;
+
   return {
     id: clean,
     thinking: 'high',
@@ -142,6 +386,6 @@ export function lookupModelInfo(raw) {
     familyId: 'custom',
     familyName: clean,
     shortFamily: clean,
-    provider: 'google',
+    provider: inferProvider(clean, clean),
   };
 }

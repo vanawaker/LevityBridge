@@ -2,9 +2,11 @@
  * QuotaMonitor — Queries Antigravity's local Connect LanguageServerService
  * (`RetrieveUserQuotaSummary` + `GetUserStatus`) using the documented
  * `ANTIGRAVITY_LS_ADDRESS` & `ANTIGRAVITY_CSRF_TOKEN` environment contract
- * to surface all 4 live quota bars (Gemini 5h + Weekly, Claude/GPT 5h + Weekly).
+ * to surface all 4 live quota bars (Gemini 5h + Weekly, Claude/GPT 5h + Weekly)
+ * AND the live dynamic `cascadeModelConfigData` model catalog in one pass.
  */
-import { MODEL_FAMILIES } from './model-catalog.mjs';
+import { normalizeLoopbackBaseUrl } from './conversation-service.mjs';
+import { computeModelCatalogRevision, MODEL_FAMILIES, parseDynamicModelCatalog } from './model-catalog.mjs';
 
 function clampFraction(raw) {
   if (raw === null || raw === undefined || raw === '') return null;
@@ -33,36 +35,73 @@ export class QuotaMonitor {
     this.fetchFn = fetchFn;
     this.minRefreshMs = minRefreshMs;
     this.cachedSnapshot = null;
+    this.cachedModelCatalog = null;
+    this.lastCatalogEndpointKey = '';
     this.lastFetchedAt = 0;
+    this._inFlightSnapshot = null;
   }
 
-  resolveEndpoint() {
+  resolveEndpoints() {
+    const candidates = [];
+    // Prefer fresh hook-persisted endpoint so LS port/token rotation heals without sidecar restart.
+    const saved = this.metaStore?.getLsEndpoint?.();
+    if (saved?.address && saved?.csrf) {
+      candidates.push({ address: saved.address, csrf: saved.csrf });
+    }
     const envAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
     const envCsrf = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
     if (envAddr && envCsrf) {
-      return { address: envAddr, csrf: envCsrf };
+      if (!candidates.some((c) => c.address === envAddr && c.csrf === envCsrf)) {
+        candidates.push({ address: envAddr, csrf: envCsrf });
+      }
     }
-    const saved = this.metaStore?.getLsEndpoint?.();
-    if (saved?.address && saved?.csrf) {
-      return { address: saved.address, csrf: saved.csrf };
+    const valid = [];
+    for (const c of candidates) {
+      const baseUrl = normalizeLoopbackBaseUrl(c.address);
+      if (baseUrl) {
+        valid.push({ address: c.address, baseUrl, csrf: c.csrf });
+      }
     }
-    return null;
+    return valid;
+  }
+
+  resolveEndpoint() {
+    return this.resolveEndpoints()[0] || null;
+  }
+
+  getModelCatalog() {
+    if (this.cachedModelCatalog?.modelFamilies?.length) {
+      return this.cachedModelCatalog;
+    }
+    const defaultModelId = 'gemini-4-neon-high';
+    return {
+      modelFamilies: MODEL_FAMILIES,
+      defaultModelId,
+      revision: computeModelCatalogRevision(MODEL_FAMILIES, defaultModelId),
+    };
   }
 
   async #callRpc(baseUrl, csrf, methodName, signal) {
-    const res = await this.fetchFn(
-      `${baseUrl}/exa.language_server_pb.LanguageServerService/${methodName}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-codeium-csrf-token': csrf,
-        },
-        body: '{}',
-        signal,
-      }
-    );
+    const invoke = async (headerName) =>
+      this.fetchFn(
+        `${baseUrl}/exa.language_server_pb.LanguageServerService/${methodName}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            [headerName]: csrf,
+          },
+          body: '{}',
+          signal,
+        }
+      );
+
+    let res = await invoke('x-antigravity-csrf-token');
+    // Targeted read-only fallback for older Antigravity builds rejecting the renamed CSRF header.
+    if (res && (res.status === 401 || res.status === 403)) {
+      res = await invoke('x-codeium-csrf-token');
+    }
     if (!res || !res.ok) return null;
     return await res.json();
   }
@@ -72,38 +111,64 @@ export class QuotaMonitor {
     if (!force && this.cachedSnapshot && now - this.lastFetchedAt < this.minRefreshMs) {
       return this.cachedSnapshot;
     }
+    if (this._inFlightSnapshot) {
+      return this._inFlightSnapshot;
+    }
 
-    const endpoint = this.resolveEndpoint();
-    if (!endpoint || typeof this.fetchFn !== 'function') {
+    const endpoints = this.resolveEndpoints();
+    if (endpoints.length === 0 || typeof this.fetchFn !== 'function') {
       return this.cachedSnapshot;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1800);
-    try {
-      const hostPart = endpoint.address.startsWith('http')
-        ? endpoint.address
-        : `http://${endpoint.address}`;
-      const baseUrl = hostPart.replace(/\/+$/, '');
+    const job = (async () => {
+      for (const endpoint of endpoints) {
+        const endpointKey = `${endpoint.baseUrl}|${endpoint.csrf.slice(0, 8)}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1800);
+        try {
+          const [summarySettled, statusSettled] = await Promise.allSettled([
+            this.#callRpc(endpoint.baseUrl, endpoint.csrf, 'RetrieveUserQuotaSummary', controller.signal),
+            this.#callRpc(endpoint.baseUrl, endpoint.csrf, 'GetUserStatus', controller.signal),
+          ]);
 
-      const [summarySettled, statusSettled] = await Promise.allSettled([
-        this.#callRpc(baseUrl, endpoint.csrf, 'RetrieveUserQuotaSummary', controller.signal),
-        this.#callRpc(baseUrl, endpoint.csrf, 'GetUserStatus', controller.signal),
-      ]);
+          const summaryData = summarySettled.status === 'fulfilled' ? summarySettled.value : null;
+          const statusData = statusSettled.status === 'fulfilled' ? statusSettled.value : null;
+          if (!summaryData && !statusData) {
+            continue;
+          }
 
-      const summaryData = summarySettled.status === 'fulfilled' ? summarySettled.value : null;
-      const statusData = statusSettled.status === 'fulfilled' ? statusSettled.value : null;
+          const dynamicCatalog = parseDynamicModelCatalog(statusData?.userStatus?.cascadeModelConfigData);
+          if (dynamicCatalog) {
+            this.cachedModelCatalog = dynamicCatalog;
+            this.lastCatalogEndpointKey = endpointKey;
+          } else if (this.lastCatalogEndpointKey && this.lastCatalogEndpointKey !== endpointKey) {
+            this.cachedModelCatalog = null;
+            this.lastCatalogEndpointKey = endpointKey;
+          }
 
-      const parsed = QuotaMonitor.parseCombined(summaryData, statusData?.userStatus);
-      if (parsed) {
-        this.cachedSnapshot = parsed;
-        this.lastFetchedAt = now;
+          const activeFamilies = this.cachedModelCatalog?.modelFamilies || MODEL_FAMILIES;
+          const parsed = QuotaMonitor.parseCombined(summaryData, statusData?.userStatus, activeFamilies);
+          if (parsed) {
+            this.cachedSnapshot = parsed;
+            this.lastFetchedAt = Date.now();
+          }
+          return this.cachedSnapshot;
+        } catch {
+          // Try next rotated endpoint candidate
+        } finally {
+          clearTimeout(timer);
+        }
       }
       return this.cachedSnapshot;
-    } catch {
-      return this.cachedSnapshot;
+    })();
+
+    this._inFlightSnapshot = job;
+    try {
+      return await job;
     } finally {
-      clearTimeout(timer);
+      if (this._inFlightSnapshot === job) {
+        this._inFlightSnapshot = null;
+      }
     }
   }
 
@@ -172,9 +237,12 @@ export class QuotaMonitor {
     return byPoolId.size > 0 ? byPoolId : null;
   }
 
-  static parseCombined(summaryPayload, userStatus) {
+  static parseCombined(summaryPayload, userStatus, families = MODEL_FAMILIES) {
+    const activeFamilies =
+      parseDynamicModelCatalog(userStatus?.cascadeModelConfigData)?.modelFamilies ||
+      (Array.isArray(families) && families.length > 0 ? families : MODEL_FAMILIES);
     const summaryPools = QuotaMonitor.parseQuotaSummaryGroups(summaryPayload);
-    const statusParsed = QuotaMonitor.parseUserStatus(userStatus);
+    const statusParsed = QuotaMonitor.parseUserStatus(userStatus, activeFamilies);
 
     if (!summaryPools && !statusParsed) return null;
 
@@ -193,7 +261,7 @@ export class QuotaMonitor {
     }
 
     const byModelId = { ...(statusParsed?.byModelId || {}) };
-    for (const fam of MODEL_FAMILIES) {
+    for (const fam of activeFamilies) {
       const poolKey = fam.provider === 'anthropic' || fam.provider === 'oss' ? 'claude_gpt' : 'gemini';
       const pool = summaryPools.get(poolKey);
       if (!pool) continue;
@@ -223,33 +291,43 @@ export class QuotaMonitor {
     };
   }
 
-  static parseUserStatus(userStatus) {
+  static parseUserStatus(userStatus, families = MODEL_FAMILIES) {
     if (!userStatus || typeof userStatus !== 'object') return null;
     const configs = userStatus?.cascadeModelConfigData?.clientModelConfigs;
     if (!Array.isArray(configs) || configs.length === 0) return null;
 
+    const activeFamilies =
+      parseDynamicModelCatalog(userStatus?.cascadeModelConfigData)?.modelFamilies ||
+      (Array.isArray(families) && families.length > 0 ? families : MODEL_FAMILIES);
+
+    const rawByModelIdLower = new Map();
     const rawByLabelLower = new Map();
     for (const cfg of configs) {
       const label = String(cfg?.label || '').trim();
+      const modelId = typeof cfg?.modelId === 'string' ? cfg.modelId.trim() : '';
       const frac = clampFraction(cfg?.quotaInfo?.remainingFraction);
-      if (!label || frac === null) continue;
+      if ((!label && !modelId) || frac === null) continue;
       const resetTime = cfg?.quotaInfo?.resetTime ? String(cfg.quotaInfo.resetTime) : null;
-      rawByLabelLower.set(label.toLowerCase(), {
-        label,
+      const entry = {
+        label: label || modelId,
         remainingFraction: Number(frac.toFixed(4)),
         remainingPercent: Math.round(frac * 100),
         resetTime,
-      });
+      };
+      if (modelId) rawByModelIdLower.set(modelId.toLowerCase(), entry);
+      if (label) rawByLabelLower.set(label.toLowerCase(), entry);
     }
-    if (rawByLabelLower.size === 0) return null;
+    if (rawByModelIdLower.size === 0 && rawByLabelLower.size === 0) return null;
 
     const byModelId = {};
     let geminiRepresentative = null;
     let claudeGptRepresentative = null;
 
-    for (const fam of MODEL_FAMILIES) {
+    for (const fam of activeFamilies) {
       for (const variant of fam.variants) {
-        const hit = rawByLabelLower.get(variant.displayName.toLowerCase());
+        const hit =
+          rawByModelIdLower.get(variant.id.toLowerCase()) ||
+          rawByLabelLower.get(variant.displayName.toLowerCase());
         if (!hit) continue;
         const windowType = detectWindowType(hit.remainingPercent, hit.resetTime);
         const entry = {
@@ -297,7 +375,7 @@ export class QuotaMonitor {
     if (claudeGptRepresentative) pools.push(claudeGptRepresentative);
 
     if (pools.length === 0) {
-      const first = rawByLabelLower.values().next().value;
+      const first = rawByModelIdLower.values().next().value || rawByLabelLower.values().next().value;
       if (first) {
         pools.push({
           id: 'default',

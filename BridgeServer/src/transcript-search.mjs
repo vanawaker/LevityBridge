@@ -166,7 +166,15 @@ export class TranscriptSearchIndex {
     this.docCache = new Map();
   }
 
+  invalidateConversation(convId) {
+    if (convId) this.docCache.delete(convId);
+  }
+
   #findConvDir(convId) {
+    if (this.brainScanner.isConversationDeletedOrKilled?.(convId)) {
+      this.docCache.delete(convId);
+      return null;
+    }
     for (const appData of this.brainScanner.discoverAppDataDirs()) {
       const convDir = join(appData, 'brain', convId);
       if (existsSync(convDir)) return convDir;
