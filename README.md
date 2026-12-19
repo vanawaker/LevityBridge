@@ -45,25 +45,32 @@ git -C ~/LevityBridge pull --ff-only && npm --prefix ~/LevityBridge run install-
 - **Zero External Dependencies**: Runs purely on Node.js (`>= 22.13`) built-in modules (`http`, `http2`, `crypto`, `zlib`, `fs`, `node:sqlite`).
 - **Official Plugin Lifecycle**: Integrates cleanly via Antigravity Sidecar + Hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`).
 - **Local-First & Private**: Sessions, thumbnails, and uploaded files travel directly between your Mac and your iOS/iPadOS device over LAN, Tailscale, or your private network. No cloud conversation storage.
-- **Fast on Cellular**: Built-in tail pagination, HTTP Gzip compression, and cached thumbnail resizing (`sips` on macOS).
-- **Smart Final-Reply & Choice-Prompt Push**: Immediately alerts your phone when your Agent asks a choice question or finishes its final reply — while silencing intermediate background-command and subagent status noise — complete with dual-synced unread clearing and cross-device To-Do flagging (`LEVITY_PUSH_RELAY_URL=off` disables push relay completely).
+- **Fast on Cellular & Reliable Sync**: Built-in tail pagination, ETag 304 / delta sync, compact WebSocket payloads, HTTP Gzip compression, idempotent uploads & sends, and cached thumbnail resizing (`sips` on macOS).
+- **Rich Workspace, Resource & Swarm Inspection**: Browse workspaces, preview project files/code/Markdown/media securely with credential-path blocking, and inspect live multi-agent Swarm boards.
+- **Live Model Catalog & Continuation Model Switching**: Syncs real-time desktop models and quota, supports choosing models when starting or continuing sessions (when supported by your Antigravity desktop CLI), and supports renaming, pinning, archiving, and deleting conversations.
+- **Smart Final-Reply & Choice-Prompt Push**: Immediately alerts your phone when your Agent asks a choice question or finishes its final reply — while silencing intermediate background-command and subagent status noise — complete with dual-synced unread clearing and cross-device To-Do flagging. Supports the default stateless relay, self-hosted direct APNs (with strict fail-closed `LEVITY_APNS_TRANSPORT=direct` / `requireDirect`), or disabling push completely (`LEVITY_PUSH_RELAY_URL=off`).
 
 ## Scope & Current Limitations
 
 **Levity** is designed as a lightweight **remote companion & monitor** for Antigravity — not a full desktop IDE replacement. Because it stays strictly within Antigravity's official public plugin & local API boundaries, a few desktop-only controls are intentionally outside scope today:
 
-- **Mid-session model switching & renaming**: You can pick any model and thinking level when creating a **new session** from Levity, and Levity displays the exact model and title from your desktop in real time. Switching models mid-conversation or renaming existing conversations is not currently exposed by Antigravity's official plugin API, so make those changes on desktop (and Levity syncs them live).
 - **Sandbox permission approval (`Always Allow`)**: High-privilege or out-of-sandbox permission prompts must be approved locally on your Mac for security. Levity sends an immediate push alert so you know when your Agent is waiting for confirmation.
-- **Mid-turn Stop / Abort**: You can send follow-up prompts, answer choice questions, and upload photos/files remotely, but forcefully cancelling an in-flight tool execution must still be done on desktop.
+- **Mid-turn Stop / Abort**: You can send follow-up prompts, switch models (on supported Antigravity desktop CLI builds), answer choice questions, and upload photos/files remotely, but forcefully cancelling an in-flight tool execution must still be done on desktop.
 - **Desktop must be awake & reachable**: Because there is no cloud mirror of your sessions, your Mac running Antigravity needs to be online and reachable over LAN or a private VPN (such as Tailscale or Surge Ponte).
 
-## Configuration (Optional Environment Variables)
+## Configuration (Optional Environment Variables & `config.json`)
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `ANTIGRAVITYZ_PORT` | `19818` | Local bridge listen port |
 | `LEVITY_PUSH_RELAY_URL` | `https://push.spaceshuttle.xyz/v1/push` | Stateless APNs push relay (`off` to disable) |
+| `LEVITY_APNS_TRANSPORT` | `auto` | Push transport policy: `auto`, `direct`, `relay`, or `disabled` |
+| `LEVITY_APNS_REQUIRE_DIRECT` | `false` | Fail-closed direct APNs (never fall back to relay if `.p8` key is unreadable) |
 | `LEVITY_APNS_KEY_PATH` | _(unset)_ | Optional self-hosted `.p8` APNs key path |
+| `LEVITY_APNS_KEY_ID` | _(unset)_ | Optional self-hosted APNs Key ID |
+| `LEVITY_APNS_TEAM_ID` | _(unset)_ | Optional self-hosted Apple Developer Team ID |
+| `LEVITY_APNS_BUNDLE_ID` | `xyz.spaceshuttle.antigravityz` | Optional APNs topic / Bundle ID |
+| `LEVITY_APNS_ENV` | `production` | APNs environment (`production` or `sandbox`) |
 
 ## Verification
 

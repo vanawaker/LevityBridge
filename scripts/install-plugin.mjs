@@ -147,9 +147,47 @@ const logoSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" f
 </svg>
 `;
 
-fs.writeFileSync(path.join(pluginDir, 'plugin.json'), JSON.stringify(pluginManifest, null, 2) + '\n');
-fs.writeFileSync(path.join(pluginDir, 'hooks.json'), JSON.stringify(hooksManifest, null, 2) + '\n');
-fs.writeFileSync(path.join(pluginDir, 'sidecars', 'bridge', 'sidecar.json'), JSON.stringify(sidecarManifest, null, 2) + '\n');
-fs.writeFileSync(path.join(pluginDir, 'assets', 'logo.svg'), logoSvg);
+function writeAtomicWithBackup(filePath, content, backups) {
+  const existed = fs.existsSync(filePath);
+  const previous = existed ? fs.readFileSync(filePath) : null;
+  backups.push({ filePath, existed, previous });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, content);
+  fs.renameSync(tmpPath, filePath);
+}
+
+function rollbackBackups(backups) {
+  const rollbackErrors = [];
+  for (let i = backups.length - 1; i >= 0; i -= 1) {
+    const { filePath, existed, previous } = backups[i];
+    try {
+      if (existed && previous !== null) {
+        const tmpPath = `${filePath}.rb.${process.pid}.${Date.now()}`;
+        fs.writeFileSync(tmpPath, previous);
+        fs.renameSync(tmpPath, filePath);
+      } else if (!existed && fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+    } catch (rbErr) {
+      rollbackErrors.push(`${filePath}: ${rbErr?.message || rbErr}`);
+    }
+  }
+  return rollbackErrors;
+}
+
+const backups = [];
+try {
+  writeAtomicWithBackup(path.join(pluginDir, 'plugin.json'), JSON.stringify(pluginManifest, null, 2) + '\n', backups);
+  writeAtomicWithBackup(path.join(pluginDir, 'hooks.json'), JSON.stringify(hooksManifest, null, 2) + '\n', backups);
+  writeAtomicWithBackup(path.join(pluginDir, 'sidecars', 'bridge', 'sidecar.json'), JSON.stringify(sidecarManifest, null, 2) + '\n', backups);
+  writeAtomicWithBackup(path.join(pluginDir, 'assets', 'logo.svg'), logoSvg, backups);
+} catch (err) {
+  const rollbackErrors = rollbackBackups(backups);
+  if (rollbackErrors.length > 0) {
+    console.error('[LevityBridge] Installer rollback errors:', rollbackErrors.join('; '));
+    err.rollbackErrors = rollbackErrors;
+  }
+  throw err;
+}
 
 console.log(JSON.stringify({ ok: true, pluginDir, nodeBin, repoRoot }, null, 2));

@@ -5,13 +5,15 @@
  * questions/permission waits, resolves workspace grouping, and nests subagents.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve as resolvePath, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { readImageDimensions } from './image-dimensions.mjs';
 import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
 import { lookupModelInfo } from './model-catalog.mjs';
+import { computeResourceId, isBlockedSecretPath } from './resource-resolver.mjs';
 import { DesktopProjects, findWorkspaceDirectory, isLazyHomeDirectory, workspacePathMetadata } from './workspace-paths.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -64,6 +66,67 @@ export function sanitizeAssistantLeakedTail(text) {
   return { displayContent: text, leakedTail: null };
 }
 
+export function normalizeSilentTokens(tokens) {
+  if (!Array.isArray(tokens)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of tokens) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(lower);
+  }
+  return out;
+}
+
+export function normalizeSilentPromptMarkers(markers) {
+  if (!Array.isArray(markers)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of markers) {
+    const clean = String(raw || '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function isSilentReplyText(text, silentReplyTokens = []) {
+  if (typeof text !== 'string' || !text) return false;
+  const normalized = normalizeSilentTokens(silentReplyTokens);
+  if (normalized.length === 0) return false;
+  const { displayContent } = sanitizeAssistantLeakedTail(text);
+  let s = displayContent.replace(/[\u200B-\u200F\u2060\uFEFF]/g, '').trim();
+  if (!s) return false;
+  // Unwrap optional matched formatting delimiters around a standalone configured silent token
+  // (e.g. `TOKEN`, **TOKEN**, [TOKEN], "TOKEN"), never matching prose.
+  let prev;
+  do {
+    prev = s;
+    if (s.startsWith('```') && s.endsWith('```') && s.length >= 6) {
+      s = s.slice(3, -3).trim();
+    } else if (
+      (s.startsWith('**') && s.endsWith('**') && s.length >= 4) ||
+      (s.startsWith('__') && s.endsWith('__') && s.length >= 4)
+    ) {
+      s = s.slice(2, -2).trim();
+    } else if (
+      (s.startsWith('`') && s.endsWith('`') && s.length >= 2) ||
+      (s.startsWith('*') && s.endsWith('*') && s.length >= 2) ||
+      (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+      (s.startsWith("'") && s.endsWith("'") && s.length >= 2) ||
+      (s.startsWith('[') && s.endsWith(']') && s.length >= 2) ||
+      (s.startsWith('(') && s.endsWith(')') && s.length >= 2)
+    ) {
+      s = s.slice(1, -1).trim();
+    }
+  } while (s !== prev);
+  return normalized.includes(s.toLowerCase());
+}
+
 function replyDigest(text) {
   return createHash('sha256').update(text).digest('hex').slice(0, 16);
 }
@@ -72,8 +135,163 @@ function assistantReplySignature(stepIdx, content, attachmentCount) {
   return `${stepIdx}:${content.length}:${attachmentCount}:${replyDigest(content)}`;
 }
 
+const EXPLICIT_CANCEL_ERROR_RE =
+  /(?:stream was interrupted|user_canceled|user cancelled|canceled by user|cancelled by user|stopped by user|aborted by user|用户已取消|已中止)/i;
+const TRANSIENT_RETRY_ERROR_RE = /^API error\s*\(attempt\s+\d+\)/i;
+const INTERNAL_UNRESOLVED_MODEL_KEY_RE = /^(?:models\/)?(?:MODEL_PLACEHOLDER_|MODEL_ALIAS_)/i;
+
+function readProtoVarint(buf, offset) {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length) {
+    const byte = buf[pos++];
+    result += (byte & 0x7f) * (2 ** shift);
+    if ((byte & 0x80) === 0) return [result, pos];
+    shift += 7;
+    if (shift > 53) return [null, buf.length];
+  }
+  return [null, buf.length];
+}
+
+function readProtoFields(buf) {
+  const fields = [];
+  if (!buf || buf.length === 0) return fields;
+  let pos = 0;
+  while (pos < buf.length) {
+    const [tag, afterTag] = readProtoVarint(buf, pos);
+    if (tag === null || tag === 0) break;
+    const fieldNumber = Math.floor(tag / 8);
+    const wireType = tag & 7;
+    pos = afterTag;
+    if (wireType === 0) {
+      const [val, next] = readProtoVarint(buf, pos);
+      if (val === null) break;
+      fields.push({ fieldNumber, wireType, value: val });
+      pos = next;
+    } else if (wireType === 2) {
+      const [len, next] = readProtoVarint(buf, pos);
+      if (len === null || len < 0 || next + len > buf.length) break;
+      fields.push({ fieldNumber, wireType, value: buf.subarray(next, next + len) });
+      pos = next + len;
+    } else if (wireType === 1) {
+      if (pos + 8 > buf.length) break;
+      pos += 8;
+    } else if (wireType === 5) {
+      if (pos + 4 > buf.length) break;
+      pos += 4;
+    } else {
+      break;
+    }
+  }
+  return fields;
+}
+
+function extractTimestampFromMetadataBytes(metaBuf) {
+  for (const field of readProtoFields(metaBuf)) {
+    if (field.fieldNumber === 1 && field.wireType === 2) {
+      let secs = null;
+      let nanos = 0;
+      for (const tsField of readProtoFields(field.value)) {
+        if (tsField.fieldNumber === 1 && tsField.wireType === 0) secs = tsField.value;
+        else if (tsField.fieldNumber === 2 && tsField.wireType === 0) nanos = tsField.value;
+      }
+      if (secs !== null && secs > 1_000_000_000) {
+        const ms = secs * 1000 + Math.floor(Math.max(0, nanos) / 1_000_000);
+        return new Date(ms).toISOString();
+      }
+    }
+  }
+  return null;
+}
+
+function extractTailErrorDetailsFromRow(row) {
+  if (!row || typeof row.idx !== 'number') return null;
+  let createdAt = null;
+  let shortMsg = '';
+  let fullMsg = '';
+  let detailMsg = '';
+
+  if (row.step_payload) {
+    try {
+      const payloadBuf = Buffer.from(row.step_payload);
+      for (const top of readProtoFields(payloadBuf)) {
+        if (top.fieldNumber === 5 && top.wireType === 2 && !createdAt) {
+          createdAt = extractTimestampFromMetadataBytes(top.value);
+        } else if (top.fieldNumber === 24 && top.wireType === 2) {
+          for (const errContainer of readProtoFields(top.value)) {
+            if (errContainer.fieldNumber === 3 && errContainer.wireType === 2) {
+              for (const errField of readProtoFields(errContainer.value)) {
+                if (errField.wireType !== 2) continue;
+                const txt = errField.value.toString('utf8').trim();
+                if (!txt) continue;
+                if (errField.fieldNumber === 1 && !shortMsg) shortMsg = txt;
+                else if (errField.fieldNumber === 2 && !fullMsg) fullMsg = txt;
+                else if (errField.fieldNumber === 9 && !detailMsg) detailMsg = txt;
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed protobuf bytes in tail row
+    }
+  }
+
+  if (!createdAt && row.metadata) {
+    try {
+      createdAt = extractTimestampFromMetadataBytes(Buffer.from(row.metadata));
+    } catch {
+      // Ignore malformed metadata bytes
+    }
+  }
+
+  let fallbackDetails = '';
+  if (!shortMsg && !fullMsg && !detailMsg && row.error_details) {
+    try {
+      const raw = Buffer.from(row.error_details).toString('utf8').trim();
+      if (raw.startsWith('{')) {
+        const parsed = JSON.parse(raw);
+        fallbackDetails = String(parsed?.error?.message || parsed?.message || '').trim();
+      } else {
+        const readable = raw.match(/[\x20-\x7e\u00a0-\uffff]{6,}/)?.[0] || '';
+        fallbackDetails = readable.trim();
+      }
+    } catch {
+      // Ignore malformed error_details
+    }
+  }
+
+  const allErrorTexts = [shortMsg, fullMsg, detailMsg, fallbackDetails].filter(Boolean);
+  const combinedErrorText = allErrorTexts.join('\n');
+  const text = allErrorTexts[0] || '执行过程中出现错误';
+  return {
+    stepIdx: row.idx,
+    status: row.status,
+    text,
+    createdAt,
+    isExplicitCancel: EXPLICIT_CANCEL_ERROR_RE.test(combinedErrorText),
+    isRetryAttempt: allErrorTexts.some((t) => TRANSIENT_RETRY_ERROR_RE.test(t)),
+    fromSqliteTail: true,
+  };
+}
+
+function extractStepErrorText(step) {
+  for (const candidate of [step?.error, step?.content]) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return '执行过程中出现错误';
+}
+
+function errorReplySignature(stepIdx, errText) {
+  return `${stepIdx}:err:${errText.length}:${replyDigest(errText)}`;
+}
+
 function extractSettingsChanges(raw) {
-  if (!raw || typeof raw !== 'string') return { modelName: null };
+  if (!raw || typeof raw !== 'string' || !raw.includes('<')) return { modelName: null };
   let modelName = null;
   const re = /<USER_SETTINGS_CHANGE>([\s\S]*?)<\/USER_SETTINGS_CHANGE>/gi;
   let m;
@@ -99,8 +317,10 @@ function stripUserWrapper(raw) {
         .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
         .replace(/The user has uploaded \d+ attachment\(s\)[\s\S]*$/gi, '');
   return body
+    .replace(/\n+The user has uploaded \d+ attachment\(s\) — inspect them directly with read_file:\n-[\s\S]*$/, '')
     .replace(/\n*\[Workspace:\s*[^\]]+\]/g, '')
     .replace(/\n*\[SESSION_MODE:\s*[^\n]+/g, '')
+    .trimEnd()
     .replace(/(?:\n+\[附件:\s*[^\]]+\]\(file:\/\/[^)]+\))+$/g, '')
     .trim();
 }
@@ -124,6 +344,17 @@ function mimeFromImageExt(fileName = '') {
 }
 
 function extractAssistantInlineImages(rawContent, convDir, stepMedia = null) {
+  const source = String(rawContent || '');
+  if ((!Array.isArray(stepMedia) || stepMedia.length === 0) && !source.includes('![')) {
+    const cleaned = source.includes('\n\n\n')
+      ? source.replace(/\n{3,}/g, '\n\n').trim()
+      : source.trim();
+    return {
+      cleanedContent: cleaned,
+      legacyContent: null,
+      attachments: [],
+    };
+  }
   const found = new Map();
   const resolvedConvDir = resolvePath(convDir);
   const allowedPrefix = resolvedConvDir + sep;
@@ -151,6 +382,7 @@ function extractAssistantInlineImages(rawContent, convDir, stepMedia = null) {
     const fName = basename(resolved);
     if (!fName || fName.startsWith('.') || inferAttachmentKind(fName) !== 'image') return null;
     let sizeBytes = 0;
+    let dims = null;
     try {
       ensureRealDirs();
       const realFile = realpathSync(resolved);
@@ -176,6 +408,7 @@ function extractAssistantInlineImages(rawContent, convDir, stepMedia = null) {
       const st = statSync(realFile);
       if (!st.isFile()) return null;
       sizeBytes = st.size;
+      dims = readImageDimensions(realFile, st);
     } catch {
       return null;
     }
@@ -187,6 +420,7 @@ function extractAssistantInlineImages(rawContent, convDir, stepMedia = null) {
         kind: 'image',
         mimeType: mimeFromImageExt(fName),
         sizeBytes,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
       });
     }
     return fName;
@@ -213,7 +447,6 @@ function extractAssistantInlineImages(rawContent, convDir, stepMedia = null) {
     }
   }
 
-  const source = String(rawContent || '');
   const legacyParts = [];
   let legacyStart = 0;
   const content = source.replace(/!\[((?:\\.|[^\]\\])*)\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/g, (full, alt, target, offset) => {
@@ -236,32 +469,43 @@ function extractAssistantInlineImages(rawContent, convDir, stepMedia = null) {
 }
 
 function extractDesktopAttachments(step) {
+  const hasMedia = Array.isArray(step?.media) && step.media.length > 0;
+  const rawContent = String(step?.content || '');
+  const hasUploadedMeta = rawContent.includes('.user_uploaded/');
+  if (!hasMedia && !hasUploadedMeta) return [];
+
   const found = new Map();
-  if (Array.isArray(step?.media)) {
+  if (hasMedia) {
     for (const m of step.media) {
       const uri = String(m?.uri || '').trim();
       const filePath = uri.startsWith('file://') ? uriToPath(uri) : uri;
       const fName = basename(filePath);
       if (!fName) continue;
+      const mimeType = String(m?.mime_type || m?.mimeType || 'application/octet-stream');
+      const kind = inferAttachmentKind(mimeType || fName);
       let sizeBytes = 0;
+      let dims = null;
       try {
-        if (filePath && existsSync(filePath)) sizeBytes = statSync(filePath).size;
+        if (filePath && existsSync(filePath)) {
+          const st = statSync(filePath);
+          sizeBytes = st.size;
+          if (kind === 'image') dims = readImageDimensions(filePath, st);
+        }
       } catch {
         // Ignore
       }
-      const mimeType = String(m?.mime_type || m?.mimeType || 'application/octet-stream');
       found.set(fName, {
         id: fName,
         name: fName,
         fileName: fName,
-        kind: inferAttachmentKind(mimeType || fName),
+        kind,
         mimeType,
         sizeBytes,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
       });
     }
   }
-  const rawContent = String(step?.content || '');
-  const metaMatch = /<ADDITIONAL_METADATA>([\s\S]*?)<\/ADDITIONAL_METADATA>/i.exec(rawContent);
+  const metaMatch = hasUploadedMeta ? /<ADDITIONAL_METADATA>([\s\S]*?)<\/ADDITIONAL_METADATA>/i.exec(rawContent) : null;
   if (metaMatch) {
     const lineRe = /^-\s*(\/[^\n]+\/\.user_uploaded\/([^\s\n]+))\s*$/gm;
     let m;
@@ -269,9 +513,15 @@ function extractDesktopAttachments(step) {
       const fullPath = m[1].trim();
       const fName = m[2].trim();
       if (!fName || found.has(fName)) continue;
+      const kind = inferAttachmentKind(fName);
       let sizeBytes = 0;
+      let dims = null;
       try {
-        if (existsSync(fullPath)) sizeBytes = statSync(fullPath).size;
+        if (existsSync(fullPath)) {
+          const st = statSync(fullPath);
+          sizeBytes = st.size;
+          if (kind === 'image') dims = readImageDimensions(fullPath, st);
+        }
       } catch {
         // Ignore
       }
@@ -279,17 +529,76 @@ function extractDesktopAttachments(step) {
         id: fName,
         name: fName,
         fileName: fName,
-        kind: inferAttachmentKind(fName),
-        mimeType: inferAttachmentKind(fName) === 'image' ? 'image/jpeg' : 'application/octet-stream',
+        kind,
+        mimeType: kind === 'image' ? mimeFromImageExt(fName) : 'application/octet-stream',
         sizeBytes,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
+      });
+    }
+  }
+  if (hasUploadedMeta) {
+    // Also extract mobile-injected `[附件: name](file:///.../.user_uploaded/<fileName>)` links from `<USER_REQUEST>`
+    // so `USER_INPUT` carries attachments immediately even before `[AntigravityZ_USER_PROMPT]` SYSTEM_MESSAGE flushes
+    // (and on `--as-user` turns that emit no SYSTEM_MESSAGE at all).
+    const linkRe = /\[附件:\s*([^\]]+)\]\((file:\/\/[^)\n]+)\)/g;
+    let lm;
+    while ((lm = linkRe.exec(rawContent)) !== null) {
+      const displayName = lm[1].trim();
+      const filePath = uriToPath(lm[2].trim());
+      if (!filePath || !filePath.includes('/.user_uploaded/')) continue;
+      const fName = basename(filePath);
+      if (!fName || found.has(fName)) continue;
+      const kind = inferAttachmentKind(fName);
+      let sizeBytes = 0;
+      let dims = null;
+      try {
+        if (existsSync(filePath)) {
+          const st = statSync(filePath);
+          sizeBytes = st.size;
+          if (kind === 'image') dims = readImageDimensions(filePath, st);
+        }
+      } catch {
+        // Ignore
+      }
+      found.set(fName, {
+        id: fName,
+        name: displayName || fName,
+        fileName: fName,
+        kind,
+        mimeType: kind === 'image' ? mimeFromImageExt(fName) : 'application/octet-stream',
+        sizeBytes,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
       });
     }
   }
   return [...found.values()];
 }
 
-function extractMobilePrompt(raw) {
+function extractMobilePrompt(raw, silentPromptMarkers = []) {
   if (!raw || typeof raw !== 'string') return null;
+  // Configured silent system wakeup markers must remain 100% invisible (never rendered as user bubbles),
+  // even if an untrusted payload inside them happens to quote `[AntigravityZ_USER_PROMPT]`.
+  if (Array.isArray(silentPromptMarkers) && silentPromptMarkers.length > 0) {
+    let earliestMarkerIdx = -1;
+    for (const marker of silentPromptMarkers) {
+      if (!marker) continue;
+      const idx = raw.indexOf(marker);
+      if (idx !== -1 && (earliestMarkerIdx === -1 || idx < earliestMarkerIdx)) {
+        earliestMarkerIdx = idx;
+      }
+    }
+    if (earliestMarkerIdx !== -1) {
+      const mobileIdx = raw.indexOf('[AntigravityZ_USER_PROMPT');
+      const switchIdx = raw.indexOf('[AntigravityZ_MODEL_SWITCH');
+      const firstMobileIdx =
+        mobileIdx !== -1 && switchIdx !== -1
+          ? Math.min(mobileIdx, switchIdx)
+          : Math.max(mobileIdx, switchIdx);
+      if (firstMobileIdx === -1 || earliestMarkerIdx < firstMobileIdx) {
+        return null;
+      }
+    }
+  }
   const switchOnlyMatch = /\[AntigravityZ_MODEL_SWITCH\s+model=([^\s\]]+)\]/.exec(raw);
   if (switchOnlyMatch) {
     const info = lookupModelInfo(switchOnlyMatch[1]);
@@ -646,6 +955,139 @@ function parsePbtxtTitle(txt) {
   return Buffer.from(bytes).toString('utf8').trim();
 }
 
+const EMPTY_PROGRESS_REVISION = createHash('sha1')
+  .update(JSON.stringify({ f: null, s: [] }))
+  .digest('hex')
+  .slice(0, 10);
+
+function computeProgressRevision(activeFocus, taskSteps) {
+  const steps = Array.isArray(taskSteps) ? taskSteps : [];
+  const focus = activeFocus || null;
+  if (!focus && steps.length === 0) return EMPTY_PROGRESS_REVISION;
+  return createHash('sha1')
+    .update(JSON.stringify({ f: focus, s: steps }))
+    .digest('hex')
+    .slice(0, 10);
+}
+
+function isGenericThinkingLabel(text) {
+  const s = String(text || '').trim();
+  return !s || s === '思考中…' || s === '思考中' || s === 'Thinking…' || s === 'Thinking';
+}
+
+function compactSubagentRoleName(role, title = '') {
+  const raw = String(role || title || '').trim();
+  if (!raw) return '';
+  const swarmMatch = /^Swarm Worker\s*\(([^)]+)\)$/i.exec(raw);
+  const shortName = (swarmMatch ? swarmMatch[1] : raw).trim();
+  if (!shortName || /^会话\s+[0-9a-f]{6,}$/i.test(shortName)) return '';
+  return shortName.length > 26 ? `${shortName.slice(0, 25)}…` : shortName;
+}
+
+function formatRunningSubagentsStatus(runningSubs) {
+  if (!Array.isArray(runningSubs) || runningSubs.length === 0) return '';
+  const pickSpecificDetail = (sub) => {
+    const raw = String(sub?.activityDetail || '').trim();
+    return isGenericThinkingLabel(raw) ? '' : raw;
+  };
+  const lead = runningSubs.find((s) => Boolean(pickSpecificDetail(s))) || runningSubs[0];
+  const leadRole = compactSubagentRoleName(lead.role, lead.title);
+  const leadDetail = pickSpecificDetail(lead);
+
+  if (runningSubs.length === 1) {
+    if (leadRole && leadDetail) return `子代理 ${leadRole} · ${leadDetail}`;
+    if (leadRole) return `子代理 ${leadRole} 运行中…`;
+    if (leadDetail) return `1 个子代理运行中 · ${leadDetail}`;
+    return '1 个子代理运行中…';
+  }
+
+  const uniqueRoles = [];
+  for (const sub of runningSubs) {
+    const r = compactSubagentRoleName(sub.role, sub.title);
+    if (r && !uniqueRoles.includes(r)) uniqueRoles.push(r);
+    if (uniqueRoles.length >= 2) break;
+  }
+  if (leadDetail) {
+    return `${runningSubs.length} 个子代理运行中 · ${leadRole ? `${leadRole}: ` : ''}${leadDetail}`;
+  }
+  if (uniqueRoles.length > 0) {
+    const suffix = runningSubs.length > uniqueRoles.length ? '等' : '';
+    return `${runningSubs.length} 个子代理运行中（${uniqueRoles.join('、')}${suffix}）`;
+  }
+  return `${runningSubs.length} 个子代理运行中…`;
+}
+
+function applyRunningSubagentsRollup({
+  runState,
+  activityDetail,
+  activeFocus,
+  pendingInteraction,
+  taskSteps,
+  subagents,
+}) {
+  const runningSubs = Array.isArray(subagents)
+    ? subagents.filter((s) => s && s.runState === 'running')
+    : [];
+  if (runningSubs.length === 0) {
+    return {
+      runState,
+      activityDetail,
+      activeFocus,
+      progressRevision: computeProgressRevision(activeFocus, taskSteps),
+      hasRunningSubagents: false,
+      runningSubagentCount: 0,
+      promotedFromIdle: false,
+    };
+  }
+  const subLabel = formatRunningSubagentsStatus(runningSubs);
+  let nextRunState = runState;
+  let nextActivityDetail = activityDetail;
+  let nextActiveFocus = activeFocus;
+  let promotedFromIdle = false;
+
+  if (runState === 'idle') {
+    nextRunState = 'running';
+    nextActivityDetail = subLabel;
+    nextActiveFocus = activeFocus || subLabel;
+    promotedFromIdle = true;
+  } else if (runState === 'running' && !pendingInteraction) {
+    if (!activeFocus && isGenericThinkingLabel(activityDetail)) {
+      nextActivityDetail = subLabel;
+      nextActiveFocus = subLabel;
+    }
+  }
+  return {
+    runState: nextRunState,
+    activityDetail: nextActivityDetail,
+    activeFocus: nextActiveFocus,
+    progressRevision: computeProgressRevision(nextActiveFocus, taskSteps),
+    hasRunningSubagents: true,
+    runningSubagentCount: runningSubs.length,
+    promotedFromIdle,
+  };
+}
+
+const SIG_EDGE_BYTES = 512;
+const SIG_MID_BYTES = 256;
+
+function statBigIntSafe(filePath) {
+  try {
+    return statSync(filePath, { bigint: true, throwIfNoEntry: false }) || null;
+  } catch {
+    return null;
+  }
+}
+
+function readExactAt(fd, buf, length, position) {
+  let total = 0;
+  while (total < length) {
+    const n = readSync(fd, buf, total, length - total, position + total);
+    if (n <= 0) return false;
+    total += n;
+  }
+  return true;
+}
+
 export class BrainScanner {
   constructor({
     appDataDirs = null,
@@ -653,28 +1095,115 @@ export class BrainScanner {
     projectsConfigDir = null,
     agentController = null,
     metaStore = null,
+    modelCatalogProvider = null,
+    silentPromptMarkers = [],
+    silentReplyTokens = [],
+    blockedResourcePaths = [],
   } = {}) {
     this.explicitAppDataDirs = appDataDirs;
     this.projectsRoot = projectsRoot;
     this.desktopProjects = new DesktopProjects(projectsConfigDir || undefined);
     this.agentController = agentController;
     this.metaStore = metaStore;
+    this.silentPromptMarkers = normalizeSilentPromptMarkers(silentPromptMarkers);
+    this.silentReplyTokens = normalizeSilentTokens(silentReplyTokens);
+    this.blockedResourcePaths = Array.isArray(blockedResourcePaths)
+      ? blockedResourcePaths.filter((p) => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
+      : [];
     this.transcriptCache = new Map();
     this.metadataCache = new Map();
     this.summariesDbCache = new Map();
+    this.summariesMergedCache = new Map();
+    this.annotationsDirCache = new Map();
+    this.artifactsCache = new Map();
+    this.realpathCache = new Map();
+    this.convDirById = new Map();
     this.convStepsDbCache = new Map();
     this.subagentsByParent = new Map();
+    this.subagentDescDirCache = new Map();
+    this.subagentDescFileCache = new Map();
+    this._lastScanCompletedAtMs = 0;
     this.annotationsCache = new Map();
     this.liveHooks = new Map();
+    this._hookSeq = 0;
     this.liveProgress = new Map(); // convId -> { focus, steps, updatedAt, stepIdx }
     this.latestTaskStepsByConv = new Map(); // convId -> TaskStepItem[]
     this.confirmedOverrides = new Map(); // convId -> { title?, pinned?, archived?, setAtMs }
     this.inFlightTools = new Map(); // convId -> { id, name, summary, bypassSandbox, commandLine, askQuestion, startedAt, progressRollback }
-    this.modelCatalogProvider = null;
+    this.answeredInteractions = new Map(); // convId -> { id, prompt, questionsSig, answerPreview, answeredAtMs }
+    this.stepClientIdAliases = new Map(); // convId -> Map<stepIndex, { clientMessageId, attachments, boundAtMs }>
+    this.modelCatalogProvider = modelCatalogProvider;
+    this.resourceIdProvider = null;
+    this._scanEpoch = 0;
+    this._inflightScans = new Map();
+    this.incrementalParseHits = 0;
+    this.fullParseCount = 0;
+  }
+
+  isSilentReply(text) {
+    return isSilentReplyText(text, this.silentReplyTokens);
   }
 
   getCachedTaskSteps(convId) {
     return this.latestTaskStepsByConv.get(convId) || [];
+  }
+
+  hasRunningSubagentsForParent(convId) {
+    if (!convId) return false;
+    const subs = this.subagentsByParent.get(convId);
+    return Array.isArray(subs) && subs.some((s) => s && s.runState === 'running');
+  }
+
+  readSubagentDescriptors(convDir) {
+    const result = new Map();
+    if (!convDir) return result;
+    const subDir = join(convDir, '.system_generated', 'subagents');
+    const dirStat = statBigIntSafe(subDir);
+    if (!dirStat) {
+      this.subagentDescDirCache.delete(subDir);
+      return result;
+    }
+    let files;
+    const cachedDir = this.subagentDescDirCache.get(subDir);
+    if (cachedDir && cachedDir.ino === dirStat.ino && cachedDir.mtimeNs === dirStat.mtimeNs) {
+      files = cachedDir.files;
+    } else {
+      try {
+        files = readdirSync(subDir).filter((f) => f.endsWith('.json'));
+      } catch {
+        return result;
+      }
+      this.subagentDescDirCache.set(subDir, {
+        ino: dirStat.ino,
+        mtimeNs: dirStat.mtimeNs,
+        files,
+      });
+    }
+    for (const file of files) {
+      const fullPath = join(subDir, file);
+      const fStat = statBigIntSafe(fullPath);
+      if (!fStat) continue;
+      const fKey = `${fStat.ino}:${fStat.mtimeNs}:${fStat.size}`;
+      let parsedEntry = this.subagentDescFileCache.get(fullPath);
+      if (!parsedEntry || parsedEntry.key !== fKey) {
+        try {
+          const raw = JSON.parse(readFileSync(fullPath, 'utf-8'));
+          const childId = String(raw?.conversationId || basename(file, '.json')).trim();
+          const role = String(raw?.subagentDescriptor?.role || '').trim();
+          const typeName = String(raw?.subagentDescriptor?.typeName || '').trim();
+          const killed = String(raw?.state || '').trim() === 'SUBAGENT_STATE_KILLED';
+          parsedEntry = { key: fKey, entry: childId ? { childId, role, typeName, killed } : null };
+        } catch {
+          parsedEntry = { key: fKey, entry: null };
+        }
+        if (this.subagentDescFileCache.size > 2048) this.subagentDescFileCache.clear();
+        this.subagentDescFileCache.set(fullPath, parsedEntry);
+      }
+      if (parsedEntry.entry) {
+        result.set(parsedEntry.entry.childId, parsedEntry.entry);
+      }
+    }
+    return result;
   }
 
   recordConfirmedAnnotationOverride(convId, patch = {}) {
@@ -686,6 +1215,8 @@ export class BrainScanner {
       setAtMs: Date.now(),
     });
     this.summariesDbCache.clear();
+    this.summariesMergedCache.clear();
+    this._scanEpoch += 1;
   }
 
   markConversationDeleted(convId) {
@@ -696,7 +1227,10 @@ export class BrainScanner {
     this.latestTaskStepsByConv.delete(convId);
     this.inFlightTools.delete(convId);
     this.metadataCache.delete(convId);
+    this.convDirById.delete(convId);
     this.summariesDbCache.clear();
+    this.summariesMergedCache.clear();
+    this._scanEpoch += 1;
     if (this.metaStore?.markConversationDeleted) {
       this.metaStore.markConversationDeleted(convId);
     }
@@ -704,12 +1238,135 @@ export class BrainScanner {
 
   isConversationDeletedOrKilled(convId) {
     if (!convId || !SAFE_CONV_RE.test(convId)) return true;
+    const lowerId = String(convId).toLowerCase();
     if (this.metaStore?.isConversationDeleted?.(convId)) return true;
+    if (this.metaStore?.conversations && typeof this.metaStore.conversations === 'object') {
+      for (const [k, v] of Object.entries(this.metaStore.conversations)) {
+        if (v?.deleted === true && k.toLowerCase() === lowerId) return true;
+      }
+    }
     for (const appData of this.discoverAppDataDirs()) {
-      const dbEntry = this.readDesktopSummariesIndex(appData).get(convId);
-      if (dbEntry?.killed) return true;
+      const dbIndex = this.readDesktopSummariesIndex(appData);
+      if (dbIndex.get(convId)?.killed) return true;
+      for (const [k, v] of dbIndex.entries()) {
+        if (v?.killed && k.toLowerCase() === lowerId) return true;
+      }
     }
     return false;
+  }
+
+  resolveConversationDir(convId) {
+    if (!convId || !SAFE_CONV_RE.test(convId)) return null;
+    if (this.isConversationDeletedOrKilled(convId)) return null;
+    const lowerRequested = String(convId).toLowerCase();
+    for (const appData of this.discoverAppDataDirs()) {
+      const brainRoot = join(appData, 'brain');
+      const convDir = join(brainRoot, convId);
+      let lst;
+      try {
+        lst = lstatSync(convDir);
+      } catch {
+        continue;
+      }
+      // Never allow a symlinked conversation directory inside brain/ to masquerade as another conversation.
+      if (lst.isSymbolicLink() || !lst.isDirectory()) continue;
+      try {
+        const realBrainRoot = realpathSync.native(brainRoot);
+        const realConvDir = realpathSync.native(convDir);
+        if (!realConvDir.startsWith(realBrainRoot + sep)) continue;
+        if (dirname(realConvDir) !== realBrainRoot) continue;
+        if (!statSync(realConvDir).isDirectory()) continue;
+        const realConvId = basename(realConvDir);
+        if (!SAFE_CONV_RE.test(realConvId)) continue;
+        if (realConvId.toLowerCase() !== lowerRequested) continue;
+        if (this.isConversationDeletedOrKilled(realConvId)) return null;
+        this.convDirById.set(realConvId, realConvDir);
+        return { convId: realConvId, requestedConvId: convId, convDir: realConvDir, realConvDir, appData, brainRoot, realBrainRoot };
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  resolveConversationWorkspacePath(convId) {
+    const convInfo = this.resolveConversationDir(convId);
+    if (!convInfo) return null;
+    const canonicalId = convInfo.convId;
+    const dbIndex = this.readDesktopSummariesIndex(convInfo.appData);
+    const dbEntry = dbIndex.get(canonicalId) || dbIndex.get(convId) || null;
+    const meta = this.metadataCache.get(canonicalId)?.meta || this.metadataCache.get(convId)?.meta || null;
+    const hook = this.liveHooks.get(canonicalId) || this.liveHooks.get(convId) || null;
+    const savedMeta = this.metaStore
+      ? (this.metaStore.getConversationMeta(canonicalId) || this.metaStore.getConversationMeta(convId))
+      : null;
+    const desktopProjects = this.readDesktopProjects();
+    const { workspacePath } = this.resolveWorkspaceBinding({
+      dbEntry,
+      meta,
+      hook,
+      savedMeta,
+      desktopProjects,
+    });
+    if (!workspacePath || workspacePath.startsWith('project://')) return null;
+    return workspacePath;
+  }
+
+  getSwarmMemberLiveState(memberConvId, parentConvId = null) {
+    if (!memberConvId || !SAFE_CONV_RE.test(memberConvId)) return null;
+    if (parentConvId) {
+      const subs = this.subagentsByParent.get(parentConvId);
+      if (Array.isArray(subs)) {
+        const matched = subs.find((s) => s && s.id === memberConvId);
+        if (matched) {
+          return {
+            runState: matched.runState || 'idle',
+            activityDetail: matched.activityDetail || null,
+          };
+        }
+      }
+    }
+    for (const subs of this.subagentsByParent.values()) {
+      if (!Array.isArray(subs)) continue;
+      const matched = subs.find((s) => s && s.id === memberConvId);
+      if (matched) {
+        return {
+          runState: matched.runState || 'idle',
+          activityDetail: matched.activityDetail || null,
+        };
+      }
+    }
+    const convInfo = this.resolveConversationDir(memberConvId);
+    if (convInfo) {
+      const canonicalMemberId = convInfo.convId;
+      const dbEntry = this.readDesktopSummariesIndex(convInfo.appData).get(canonicalMemberId) || null;
+      const rawParsed = this.parseTranscript(convInfo.convDir);
+      const rawPending = this.resolvePendingInteraction(canonicalMemberId, rawParsed, convInfo.convDir);
+      const { parsed, runStatus, pendingInteraction } = this.#resolveEffectiveTranscriptAndRunState(
+        canonicalMemberId,
+        rawParsed,
+        dbEntry,
+        rawPending,
+        { convDir: convInfo.convDir, includeStepsDb: true }
+      );
+      const progress = this.resolveActiveProgress(canonicalMemberId, parsed, runStatus);
+      const activityDetail =
+        runStatus.activity === 'waiting'
+          ? (pendingInteraction?.prompt || runStatus.detail)
+          : (progress.activeFocus || runStatus.detail);
+      return {
+        runState: runStatus.state || 'idle',
+        activityDetail: activityDetail || null,
+      };
+    }
+    const hook = this.liveHooks.get(memberConvId);
+    if (hook && Date.now() - (hook.updatedAt || 0) < 90_000) {
+      return {
+        runState: hook.activity === 'idle' ? 'idle' : 'running',
+        activityDetail: hook.detail || null,
+      };
+    }
+    return null;
   }
 
   #applyConfirmedOverride(convId, dbEntry) {
@@ -793,19 +1450,17 @@ export class BrainScanner {
 
   readDesktopSummariesIndex(appData) {
     const dbPath = join(appData, 'conversation_summaries.db');
-    const result = new Map();
+    const dbStat = statBigIntSafe(dbPath);
+    let dbCacheKey = 'none';
+    let dbMap = null;
 
-    if (existsSync(dbPath)) {
+    if (dbStat) {
       try {
-        const dbStat = statSync(dbPath);
-        const walPath = `${dbPath}-wal`;
-        const walStat = existsSync(walPath) ? statSync(walPath) : null;
-        const cacheKey = `${dbStat.mtimeMs}:${dbStat.size}:${walStat?.mtimeMs || 0}:${walStat?.size || 0}`;
-        const cached = this.summariesDbCache.get(appData);
-        if (cached && cached.key === cacheKey) {
-          for (const [k, v] of cached.map.entries()) {
-            result.set(k, { ...v });
-          }
+        const walStat = statBigIntSafe(`${dbPath}-wal`);
+        dbCacheKey = `${dbStat.ino}:${dbStat.mtimeNs}:${dbStat.size}:${walStat?.ino || 0}:${walStat?.mtimeNs || 0}:${walStat?.size || 0}`;
+        const cachedDb = this.summariesDbCache.get(appData);
+        if (cachedDb && cachedDb.key === dbCacheKey) {
+          dbMap = cachedDb.map;
         } else {
           const freshMap = new Map();
           const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -874,10 +1529,8 @@ export class BrainScanner {
           } finally {
             db.close();
           }
-          this.summariesDbCache.set(appData, { key: cacheKey, map: freshMap });
-          for (const [k, v] of freshMap.entries()) {
-            result.set(k, { ...v });
-          }
+          this.summariesDbCache.set(appData, { key: dbCacheKey, map: freshMap });
+          dbMap = freshMap;
         }
       } catch {
         // Ignore transient SQLite lock/checkpoint states
@@ -885,17 +1538,45 @@ export class BrainScanner {
     }
 
     const annDir = join(appData, 'annotations');
-    if (existsSync(annDir)) {
-      try {
-        for (const entry of readdirSync(annDir, { withFileTypes: true })) {
-          if (!entry.isFile() || !entry.name.endsWith('.pbtxt')) continue;
-          const convId = entry.name.slice(0, -'.pbtxt'.length);
-          const fPath = join(annDir, entry.name);
-          const st = statSync(fPath);
-          const annCacheKey = `${st.mtimeMs}:${st.size}`;
-          let ann = this.annotationsCache.get(fPath);
-          if (!ann || ann.cacheKey !== annCacheKey) {
-            const txt = readFileSync(fPath, 'utf-8');
+    const annDirStat = statBigIntSafe(annDir);
+    let annList = null;
+    let annDirKey = 'none';
+    if (annDirStat && annDirStat.isDirectory()) {
+      annDirKey = `${annDirStat.ino}:${annDirStat.mtimeNs}`;
+      const cachedDir = this.annotationsDirCache.get(annDir);
+      if (cachedDir && cachedDir.key === annDirKey) {
+        annList = cachedDir.files;
+      } else {
+        try {
+          const files = [];
+          for (const entry of readdirSync(annDir, { withFileTypes: true })) {
+            if (!entry.isFile() || !entry.name.endsWith('.pbtxt')) continue;
+            files.push({
+              convId: entry.name.slice(0, -'.pbtxt'.length),
+              fPath: join(annDir, entry.name),
+            });
+          }
+          annList = files;
+          this.annotationsDirCache.set(annDir, { key: annDirKey, files });
+        } catch {
+          annList = null;
+        }
+      }
+    }
+
+    const parsedAnns = [];
+    let annSigParts = annDirKey;
+    if (annList && annList.length > 0) {
+      const sigChunks = [annDirKey];
+      for (const item of annList) {
+        const st = statBigIntSafe(item.fPath);
+        if (!st) continue;
+        const annCacheKey = `${st.ino}:${st.mtimeNs}:${st.size}`;
+        sigChunks.push(annCacheKey);
+        let ann = this.annotationsCache.get(item.fPath);
+        if (!ann || ann.cacheKey !== annCacheKey) {
+          try {
+            const txt = readFileSync(item.fPath, 'utf-8');
             const unquoted = txt.replace(/"(?:\\.|[^"\\])*"/g, '""');
             const pinned = /\bpinned:\s*true\b/.test(unquoted);
             const archived = /\barchived:\s*true\b/.test(unquoted);
@@ -904,38 +1585,63 @@ export class BrainScanner {
             const lastUserViewMs = viewMatch
               ? Number(viewMatch[1]) * 1000 + Math.floor(Number(viewMatch[2] || 0) / 1e6)
               : 0;
-            ann = { cacheKey: annCacheKey, mtimeMs: st.mtimeMs, pinned, archived, title, lastUserViewMs };
-            this.annotationsCache.set(fPath, ann);
+            ann = {
+              cacheKey: annCacheKey,
+              mtimeMs: Number(st.mtimeNs) / 1e6,
+              pinned,
+              archived,
+              title,
+              lastUserViewMs,
+            };
+            this.annotationsCache.set(item.fPath, ann);
+          } catch {
+            continue;
           }
-          const existing = result.get(convId) || {
-            title: '',
-            workspaceUri: '',
-            projectId: '',
-            status: '',
-            parentConversationId: '',
-            nestingDepth: 0,
-            notFullyIdle: false,
-            killed: false,
-            archived: false,
-            modifiedMs: st.mtimeMs,
-            pinned: false,
-            lastUserViewMs: 0,
-          };
-          existing.pinned = Boolean(ann.pinned);
-          existing.archived = Boolean(ann.archived);
-          // Desktop Antigravity updates `annotations/<id>.pbtxt` atomically upon every rename,
-          // often before `conversation_summaries.db` WAL checkpoints flush.
-          if (ann.title) {
-            existing.title = ann.title;
-          }
-          existing.lastUserViewMs = Math.max(existing.lastUserViewMs || 0, ann.lastUserViewMs || 0);
-          result.set(convId, existing);
         }
-      } catch {
-        // Ignore annotation parse errors
+        parsedAnns.push({ convId: item.convId, ann });
       }
+      annSigParts = sigChunks.join('|');
     }
 
+    const mergedKey = `${dbCacheKey}||${annSigParts}`;
+    const cachedMerged = this.summariesMergedCache.get(appData);
+    if (cachedMerged && cachedMerged.key === mergedKey) {
+      return cachedMerged.map;
+    }
+
+    const result = new Map();
+    if (dbMap) {
+      for (const [k, v] of dbMap.entries()) {
+        result.set(k, { ...v });
+      }
+    }
+    for (const { convId, ann } of parsedAnns) {
+      const existing = result.get(convId) || {
+        title: '',
+        workspaceUri: '',
+        projectId: '',
+        status: '',
+        parentConversationId: '',
+        nestingDepth: 0,
+        notFullyIdle: false,
+        killed: false,
+        archived: false,
+        modifiedMs: ann.mtimeMs,
+        pinned: false,
+        lastUserViewMs: 0,
+      };
+      existing.pinned = Boolean(ann.pinned);
+      existing.archived = Boolean(ann.archived);
+      // Desktop Antigravity updates `annotations/<id>.pbtxt` atomically upon every rename,
+      // often before `conversation_summaries.db` WAL checkpoints flush.
+      if (ann.title) {
+        existing.title = ann.title;
+      }
+      existing.lastUserViewMs = Math.max(existing.lastUserViewMs || 0, ann.lastUserViewMs || 0);
+      result.set(convId, existing);
+    }
+
+    this.summariesMergedCache.set(appData, { key: mergedKey, map: result });
     return result;
   }
 
@@ -965,7 +1671,23 @@ export class BrainScanner {
       stoppedAt = 0;
     } else if (hookName === 'PreInvocation') {
       // PreInvocation can fire before each model step inside a multi-step turn; keep active checklist/focus intact.
-      this.inFlightTools.delete(convId);
+      // When synthesized at the end of a mobile send, never revert a newer/same-ms Stop/activity hook or wipe a newer PreToolUse.
+      const synthBefore = typeof payload?.syntheticBeforeMs === 'number' ? payload.syntheticBeforeMs : null;
+      const synthBeforeSeq = typeof payload?.syntheticBeforeHookSeq === 'number' ? payload.syntheticBeforeHookSeq : null;
+      if (
+        (synthBeforeSeq !== null && (prev.hookSeq || 0) > synthBeforeSeq) ||
+        (synthBefore !== null && ((prev.stoppedAt || 0) >= synthBefore || (prev.updatedAt || 0) > synthBefore))
+      ) {
+        return prev;
+      }
+      const existingInFlight = this.inFlightTools.get(convId);
+      if (
+        !existingInFlight ||
+        (synthBeforeSeq !== null && (existingInFlight.hookSeq || 0) <= synthBeforeSeq) ||
+        (synthBeforeSeq === null && (synthBefore === null || (existingInFlight.startedAt || 0) <= synthBefore))
+      ) {
+        this.inFlightTools.delete(convId);
+      }
       activity = 'thinking';
       detail = prevProg.focus || '思考中…';
       stoppedAt = 0;
@@ -1012,6 +1734,7 @@ export class BrainScanner {
         askQuestion,
         progressRollback,
         startedAt: Date.now(),
+        hookSeq: this._hookSeq + 1,
       });
       activity = askQuestion ? 'waiting' : 'working';
       detail = askQuestion
@@ -1084,10 +1807,15 @@ export class BrainScanner {
       modelUpdatedAt: incomingModel ? nowHookMs : (prev.modelUpdatedAt || 0),
       stoppedAt,
       continuationActive,
+      terminationReason: hookName === 'Stop' && typeof payload?.terminationReason === 'string'
+        ? payload.terminationReason
+        : null,
       turnUpdatedAt: isProgressOnlyTick ? (prev.turnUpdatedAt || prev.updatedAt || nowHookMs) : nowHookMs,
       updatedAt: nowHookMs,
+      hookSeq: ++this._hookSeq,
     };
     this.liveHooks.set(convId, entry);
+    this._scanEpoch += 1;
 
     if (this.metaStore && workspacePaths.length > 0) {
       this.metaStore.rememberWorkspace(convId, workspacePaths[0]);
@@ -1163,6 +1891,781 @@ export class BrainScanner {
     return null;
   }
 
+  #findTranscriptWithStat(convDir) {
+    const logsDir = join(convDir, '.system_generated', 'logs');
+    const fullPath = join(logsDir, 'transcript_full.jsonl');
+    const fullStat = statBigIntSafe(fullPath);
+    if (fullStat) return { tPath: fullPath, st: fullStat };
+    const compactPath = join(logsDir, 'transcript.jsonl');
+    const compactStat = statBigIntSafe(compactPath);
+    if (compactStat) return { tPath: compactPath, st: compactStat };
+    return null;
+  }
+
+  #createTranscriptState() {
+    const candidateRoots = [this.projectsRoot];
+    const homeProjects = join(homedir(), 'Projects');
+    if (!candidateRoots.includes(homeProjects)) candidateRoots.push(homeProjects);
+    return {
+      mergedItems: [],
+      spawnedSubagents: [],
+      turnPendingTasks: new Map(),
+      turnPendingSubagents: new Map(),
+      firstUserText: '',
+      lastPreviewSource: null,
+      cachedPreviewSource: null,
+      cachedPreviewValue: '',
+      lastTimestamp: null,
+      rawLastAssistantReplyMs: 0,
+      hasMtimeFallbackReply: false,
+      lastAssistantStepIndex: -1,
+      lastTriggerStepIndex: -1,
+      lastNoReplyStepIndex: -1,
+      lastAssistantSigMeta: null,
+      cachedSigMeta: null,
+      cachedReplySig: '',
+      cachedLegacyImageReplySig: '',
+      hasNonBookkeepingStepAfterLastAssistant: false,
+      stepCount: 0,
+      lastStepIndex: null,
+      lastStepType: null,
+      detectedModelRaw: null,
+      detectedModelMs: 0,
+      detectedMode: null,
+      activeFocus: null,
+      taskSteps: [],
+      lastProgressUpdatedMs: 0,
+      unansweredQuestion: null,
+      pendingToolBatch: null, // { ownerIndex, toolStartOffset, meta, cursor }
+      pendingError: null, // { stepIdx, text, createdAt, isRetryAttempt, isExplicitCancel }
+      workspaceScores: new Map(),
+      candidateRoots,
+      candidatePrefixes: candidateRoots.map((r) => ({ root: r, prefix: r + sep })),
+    };
+  }
+
+  #cloneTranscriptState(state) {
+    return {
+      ...state,
+      mergedItems: state.mergedItems.slice(),
+      spawnedSubagents: state.spawnedSubagents.slice(),
+      turnPendingTasks: new Map(state.turnPendingTasks),
+      turnPendingSubagents: new Map(state.turnPendingSubagents),
+      taskSteps: state.taskSteps.slice(),
+      pendingToolBatch: state.pendingToolBatch
+        ? {
+            ownerIndex: state.pendingToolBatch.ownerIndex,
+            toolStartOffset: state.pendingToolBatch.toolStartOffset,
+            meta: state.pendingToolBatch.meta,
+            cursor: state.pendingToolBatch.cursor,
+          }
+        : null,
+      pendingError: state.pendingError ? { ...state.pendingError } : null,
+      workspaceScores: new Map(state.workspaceScores),
+    };
+  }
+
+  #consumeTranscriptBuffer(state, buf, convDir, cowMode) {
+    const clonedIndices = cowMode ? new Set() : null;
+    const ensureMutableItem = (idx) => {
+      if (!cowMode || clonedIndices.has(idx)) return state.mergedItems[idx];
+      const orig = state.mergedItems[idx];
+      const cloned = {
+        ...orig,
+        toolCalls: orig.toolCalls.map((t) => ({ ...t })),
+        attachments: Array.isArray(orig.attachments) ? orig.attachments.slice() : [],
+        ...(Array.isArray(orig.segments) ? { segments: orig.segments.map((s) => ({ ...s })) } : {}),
+      };
+      state.mergedItems[idx] = cloned;
+      clonedIndices.add(idx);
+      return cloned;
+    };
+
+    const commitErrorToState = (err) => {
+      if (!err) return;
+      const errText = err.text || '执行过程中出现错误';
+      state.activeFocus = null;
+      state.lastPreviewSource = {
+        kind: 'raw',
+        text: errText,
+        collapseSpaces: false,
+      };
+      const errMs = err.createdAt ? Date.parse(err.createdAt) : 0;
+      if (Number.isFinite(errMs) && errMs > 0) {
+        if (errMs > state.rawLastAssistantReplyMs) {
+          state.rawLastAssistantReplyMs = errMs;
+        }
+      } else {
+        state.hasMtimeFallbackReply = true;
+      }
+      if (err.stepIdx >= state.lastAssistantStepIndex) {
+        state.lastAssistantStepIndex = err.stepIdx;
+        state.lastAssistantSigMeta = {
+          kind: 'error',
+          stepIdx: err.stepIdx,
+          content: errText,
+          attCount: 0,
+          legacyContent: null,
+        };
+        state.hasNonBookkeepingStepAfterLastAssistant = false;
+      }
+      state.mergedItems.push({
+        id: `step-${err.stepIdx}`,
+        stepIndex: err.stepIdx,
+        role: 'error',
+        origin: 'system',
+        content: errText,
+        thinking: null,
+        toolCalls: [],
+        attachments: [],
+        createdAt: err.createdAt || null,
+      });
+    };
+
+    const scoreTextForProjects = (str, weight) => {
+      if (!str || typeof str !== 'string') return;
+      for (const { root, prefix } of state.candidatePrefixes) {
+        let idx = str.indexOf(prefix);
+        while (idx !== -1) {
+          const rest = str.slice(idx + prefix.length);
+          const projName = rest.split(/[/\s"'`\\]/)[0];
+          if (projName && !projName.startsWith('.')) {
+            const fullProj = join(root, projName);
+            state.workspaceScores.set(fullProj, (state.workspaceScores.get(fullProj) || 0) + weight);
+          }
+          idx = str.indexOf(prefix, idx + prefix.length);
+        }
+      }
+    };
+
+    const cleanVal = (v) => String(v ?? '').replace(/^"|"$/g, '').trim();
+    const bufLen = buf.length;
+    let pos = 0;
+
+    while (pos < bufLen) {
+      let end = buf.indexOf(0x0a, pos);
+      if (end === -1) end = bufLen;
+      let lineEnd = end;
+      if (lineEnd > pos && buf[lineEnd - 1] === 0x0d) lineEnd -= 1;
+      const start = pos;
+      pos = end + 1;
+      if (lineEnd <= start) continue;
+
+      const trimmed = buf.toString('utf8', start, lineEnd).trim();
+      if (!trimmed) continue;
+
+      let step;
+      try {
+        step = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
+
+      state.stepCount += 1;
+      const stepIdx = typeof step.step_index === 'number' ? step.step_index : state.stepCount - 1;
+      state.lastStepIndex = stepIdx;
+      const createdAt = step.created_at || null;
+      if (createdAt) state.lastTimestamp = createdAt;
+      const previousStepType = state.lastStepType;
+      state.lastStepType = step.type || null;
+
+      if (step.type === 'USER_INPUT') {
+        if (state.pendingError) {
+          commitErrorToState(state.pendingError);
+          state.pendingError = null;
+        }
+        if (stepIdx > state.lastTriggerStepIndex) {
+          state.lastTriggerStepIndex = stepIdx;
+        }
+        if (state.lastAssistantStepIndex >= 0) {
+          state.hasNonBookkeepingStepAfterLastAssistant = true;
+        }
+        state.pendingToolBatch = null;
+        state.unansweredQuestion = null;
+        state.activeFocus = null;
+        state.taskSteps = [];
+        state.turnPendingTasks.clear();
+        state.turnPendingSubagents.clear();
+        const rawContent = step.content || '';
+        const settings = extractSettingsChanges(rawContent);
+        if (settings.modelName) {
+          state.detectedModelRaw = settings.modelName;
+          const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+          if (stepMs > state.detectedModelMs) state.detectedModelMs = stepMs;
+        }
+        const desktopAtts = extractDesktopAttachments(step);
+        const text = stripUserWrapper(rawContent);
+        if (!text && desktopAtts.length === 0) continue;
+        if (text) scoreTextForProjects(text, 2);
+        if (!state.firstUserText && text) state.firstUserText = text;
+        state.lastPreviewSource = {
+          kind: 'raw',
+          text: text || `[附件] ${desktopAtts.map((a) => a.name).join('、')}`,
+          collapseSpaces: false,
+        };
+
+        // Deduplicate if `[AntigravityZ_USER_PROMPT]` SYSTEM_MESSAGE arrived right before USER_INPUT
+        const lastIdx = state.mergedItems.length - 1;
+        const prevItem = lastIdx >= 0 ? state.mergedItems[lastIdx] : null;
+        if (
+          prevItem &&
+          prevItem.role === 'user' &&
+          prevItem.origin === 'ios' &&
+            previousStepType === 'SYSTEM_MESSAGE' &&
+          isSameUserTurnText(prevItem.content, text)
+        ) {
+          const mutPrev = ensureMutableItem(lastIdx);
+          mutPrev.stepIndex = stepIdx;
+          mutPrev.createdAt = createdAt || mutPrev.createdAt;
+          if (desktopAtts.length > 0 && (!mutPrev.attachments || mutPrev.attachments.length === 0)) {
+            mutPrev.attachments = desktopAtts;
+          }
+          continue;
+        }
+
+        state.mergedItems.push({
+          id: `step-${stepIdx}`,
+          stepIndex: stepIdx,
+          role: 'user',
+          origin: step.source === 'USER_EXPLICIT' ? 'desktop' : 'ios',
+          content: text,
+          thinking: null,
+          toolCalls: [],
+          attachments: desktopAtts,
+          createdAt,
+        });
+      } else if (step.type === 'SYSTEM_MESSAGE') {
+        if (stepIdx > state.lastTriggerStepIndex) {
+          state.lastTriggerStepIndex = stepIdx;
+        }
+        const sysContent = String(step.content || '');
+        const mobile = extractMobilePrompt(sysContent, this.silentPromptMarkers);
+        if (mobile && mobile.text) {
+          if (state.pendingError) {
+            commitErrorToState(state.pendingError);
+            state.pendingError = null;
+          }
+          if (state.lastAssistantStepIndex >= 0) {
+            state.hasNonBookkeepingStepAfterLastAssistant = true;
+          }
+          state.pendingToolBatch = null;
+          state.unansweredQuestion = null;
+          state.activeFocus = null;
+          state.taskSteps = [];
+          state.turnPendingTasks.clear();
+          state.turnPendingSubagents.clear();
+          if (mobile.mode) state.detectedMode = mobile.mode;
+          if (!state.firstUserText && !mobile.isControlOnly) state.firstUserText = mobile.text;
+          state.lastPreviewSource = {
+            kind: 'raw',
+            text: mobile.text,
+            collapseSpaces: false,
+          };
+
+          // Deduplicate when PreInvocation hook injected `USER_INPUT` right BEFORE `[AntigravityZ_USER_PROMPT]` SYSTEM_MESSAGE!
+          const lastIdx = state.mergedItems.length - 1;
+          const prevItem = lastIdx >= 0 ? state.mergedItems[lastIdx] : null;
+          if (
+            prevItem &&
+            prevItem.role === 'user' &&
+            isSameUserTurnText(prevItem.content, mobile.text)
+          ) {
+            const mutPrev = ensureMutableItem(lastIdx);
+            if (mobile.clientMessageId) {
+              mutPrev.id = mobile.clientMessageId;
+            }
+            mutPrev.origin = 'ios';
+            mutPrev.content = mobile.text;
+            mutPrev.stepIndex = stepIdx;
+            mutPrev.createdAt = createdAt || mutPrev.createdAt;
+            continue;
+          }
+
+          state.mergedItems.push({
+            id: mobile.clientMessageId || `step-${stepIdx}`,
+            stepIndex: stepIdx,
+            role: 'user',
+            origin: 'ios',
+            content: mobile.text,
+            thinking: null,
+            toolCalls: [],
+            attachments: [],
+            createdAt,
+          });
+        } else if (state.turnPendingTasks.size > 0 || state.turnPendingSubagents.size > 0) {
+          // Track completion of background tasks & subagents launched during the active turn.
+          // Ignore periodic "still running after Ns" heartbeat notices so an actually running task stays tracked.
+          const isStillRunningNotice = /Background command is still running after/i.test(sysContent);
+          const senderMatch = /\bsender=([^\s\n]+)/.exec(sysContent);
+          if (senderMatch && !isStillRunningNotice) {
+            state.turnPendingTasks.delete(senderMatch[1]);
+            state.turnPendingSubagents.delete(senderMatch[1]);
+          }
+          if (state.turnPendingTasks.size > 0) {
+            const taskDoneMatch =
+              /Task id "([^"]+)"\s+(?:finished|failed|cancelled|canceled|killed|stopped|exited)/i.exec(sysContent);
+            if (taskDoneMatch) {
+              state.turnPendingTasks.delete(taskDoneMatch[1]);
+            }
+          }
+        }
+      } else if (step.type === 'PLANNER_RESPONSE') {
+        // Any subsequent PLANNER_RESPONSE (even tool-only) proves same-turn recovery from a deferred retry error.
+        if (state.pendingError) {
+          state.pendingError = null;
+        }
+        if (typeof step.model === 'string' && step.model.trim()) {
+          state.detectedModelRaw = step.model.trim();
+          const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+          if (stepMs > state.detectedModelMs) state.detectedModelMs = stepMs;
+        }
+        const rawToolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+        const batchMeta = [];
+        const mappedTools = rawToolCalls.map((tc, i) => {
+          const args = tc?.args || {};
+          const tName = tc?.name || 'tool';
+          const rawDaemon = args.IsDaemon;
+          const isDaemon = rawDaemon === true || cleanVal(rawDaemon).toLowerCase() === 'true';
+          const parsedFocus = tName === 'update_focus' ? parseUpdateFocusArgs(args) : null;
+          const parsedSteps = tName === 'update_steps' ? parseUpdateStepsArgs(args) : null;
+          batchMeta.push({ isDaemon, parsedFocus, parsedSteps });
+          if (args.Path) {
+            const cleanPath = cleanVal(args.Path);
+            const weight = (tName === 'write_file' || tName === 'edit_file') ? 5 : (tName === 'run_command' ? 3 : 1);
+            scoreTextForProjects(cleanPath, weight);
+          }
+          if (args.CommandLine) scoreTextForProjects(String(args.CommandLine), 3);
+
+          if (tName === 'manage_task' && cleanVal(args.Action) === 'kill') {
+            const killId = cleanVal(args.TaskId);
+            if (killId) state.turnPendingTasks.delete(killId);
+          }
+          if (tName === 'manage_subagents') {
+            const act = cleanVal(args.Action);
+            if (act === 'kill_all') {
+              state.turnPendingSubagents.clear();
+            } else if (act === 'kill' && Array.isArray(args.ConversationIds)) {
+              for (const cid of args.ConversationIds) {
+                state.turnPendingSubagents.delete(cleanVal(cid));
+              }
+            }
+          }
+
+          if (tName === 'ask_question') {
+            const parsedQ = parseAskQuestionArgs(args);
+            if (parsedQ) {
+              state.unansweredQuestion = {
+                id: tc?.id || `ask-${stepIdx}-${i}`,
+                kind: 'question',
+                title: '等待你的确认',
+                prompt: parsedQ.question,
+                options: parsedQ.options,
+                multiSelect: parsedQ.multiSelect,
+                questions: parsedQ.questions,
+              };
+            }
+          }
+          if (tName === 'invoke_subagent') {
+            state.spawnedSubagents.push({
+              role: cleanVal(args.Role || 'Subagent'),
+              typeName: cleanVal(args.TypeName || 'subagent'),
+            });
+          }
+          return {
+            id: tc?.id || `tc-${stepIdx}-${i}`,
+            name: tName,
+            summary: summarizeToolArgs(tName, args),
+            status: 'done',
+            outputPreview: '',
+          };
+        });
+
+        const rawAssistantContent = typeof step.content === 'string' ? step.content.trim() : '';
+        const { cleanedContent: rawExtractedContent, legacyContent: rawLegacyContent, attachments: assistantAtts } = extractAssistantInlineImages(
+          rawAssistantContent,
+          convDir,
+          step.media
+        );
+        const thinking = typeof step.thinking === 'string' ? step.thinking.trim() : '';
+        const { displayContent: rawDisplayContent, leakedTail: rawLeakedTail } = sanitizeAssistantLeakedTail(rawExtractedContent);
+        if (state.turnPendingTasks.size > 0 || state.turnPendingSubagents.size > 0) {
+          const embeddedSystemText = rawLeakedTail || (rawAssistantContent.includes('<SYSTEM_MESSAGE>') ? rawAssistantContent : '');
+          if (embeddedSystemText) {
+            // Antigravity occasionally concatenates a background-task completion <SYSTEM_MESSAGE> onto the tail
+            // of the previous PLANNER_RESPONSE instead of emitting a standalone SYSTEM_MESSAGE step.
+            for (const m of embeddedSystemText.matchAll(
+              /Task id "([^"]+)"\s+(?:finished|failed|cancelled|canceled|killed|stopped|exited)/gi
+            )) {
+              if (m[1]) state.turnPendingTasks.delete(m[1]);
+            }
+            for (const m of embeddedSystemText.matchAll(
+              /\bsender=([^\s\n]+)[\s\S]{0,180}?(?:finished|failed|cancelled|canceled|killed|stopped|exited)/gi
+            )) {
+              if (m[1]) {
+                state.turnPendingTasks.delete(m[1]);
+                state.turnPendingSubagents.delete(m[1]);
+              }
+            }
+          }
+        }
+
+        const isSilentReply = assistantAtts.length === 0 && this.isSilentReply(rawDisplayContent);
+        if (isSilentReply && mappedTools.length === 0) {
+          if (stepIdx >= state.lastNoReplyStepIndex) {
+            state.lastNoReplyStepIndex = stepIdx;
+          }
+          state.activeFocus = null;
+          state.pendingToolBatch = null;
+          // If this silent reply turn previously pushed an empty tool-only assistant bubble
+          // after the current trigger step, drop that orphan bubble too so no blank turn lingers.
+          const lastIdx = state.mergedItems.length - 1;
+          const prev = lastIdx >= 0 ? state.mergedItems[lastIdx] : null;
+          if (
+            prev &&
+            prev.role === 'assistant' &&
+            !prev.content &&
+            (!prev.attachments || prev.attachments.length === 0) &&
+            prev.stepIndex > state.lastTriggerStepIndex
+          ) {
+            state.mergedItems.pop();
+            if (clonedIndices) clonedIndices.delete(lastIdx);
+          }
+          continue;
+        }
+
+        const content = isSilentReply ? '' : rawExtractedContent;
+        const legacyContent = isSilentReply ? null : rawLegacyContent;
+        const displayContent = isSilentReply ? '' : rawDisplayContent;
+        const leakedTail = isSilentReply ? null : rawLeakedTail;
+
+        if (content || assistantAtts.length > 0) {
+          const replyMs = createdAt ? Date.parse(createdAt) : 0;
+          if (Number.isFinite(replyMs) && replyMs > 0) {
+            if (replyMs > state.rawLastAssistantReplyMs) {
+              state.rawLastAssistantReplyMs = replyMs;
+            }
+          } else {
+            state.hasMtimeFallbackReply = true;
+          }
+          if (stepIdx >= state.lastAssistantStepIndex) {
+            state.lastAssistantStepIndex = stepIdx;
+            state.lastAssistantSigMeta = {
+              kind: 'assistant',
+              stepIdx,
+              content,
+              attCount: assistantAtts.length,
+              legacyContent,
+            };
+            state.hasNonBookkeepingStepAfterLastAssistant = false;
+          }
+        } else if (mappedTools.length > 0 && state.lastAssistantStepIndex >= 0) {
+          state.hasNonBookkeepingStepAfterLastAssistant = true;
+        }
+        if (displayContent) {
+          state.lastPreviewSource = {
+            kind: 'raw',
+            text: displayContent,
+            collapseSpaces: true,
+          };
+        } else if (assistantAtts.length > 0) {
+          state.lastPreviewSource = {
+            kind: 'raw',
+            text: `[图片] ${assistantAtts.map((a) => a.name).join('、')}`,
+            collapseSpaces: false,
+          };
+        } else if (leakedTail !== null) {
+          state.lastPreviewSource = {
+            kind: 'literal',
+            text: LEAKED_ASSISTANT_PREVIEW_FALLBACK,
+          };
+        }
+
+        const isTurnFinal = mappedTools.length === 0 && (Boolean(content) || assistantAtts.length > 0);
+        const hasVisibleBody = Boolean(content) || assistantAtts.length > 0;
+        if (isTurnFinal) {
+          state.activeFocus = null;
+        }
+
+        const lastIdx = state.mergedItems.length - 1;
+        const prev = lastIdx >= 0 ? state.mergedItems[lastIdx] : null;
+        let ownerIndex;
+        let toolStartOffset;
+        if (
+          prev &&
+          prev.role === 'assistant' &&
+          !prev.content &&
+          (!prev.attachments || prev.attachments.length === 0)
+        ) {
+          const mutPrev = ensureMutableItem(lastIdx);
+          if (thinking) {
+            mutPrev.thinking = mutPrev.thinking ? `${mutPrev.thinking}\n\n${thinking}` : thinking;
+          }
+          toolStartOffset = mutPrev.toolCalls.length;
+          if (hasVisibleBody) {
+            mutPrev.preContentToolCount = toolStartOffset;
+          }
+          if (mappedTools.length > 0) {
+            mutPrev.toolCalls.push(...mappedTools);
+          }
+          if (thinking || mappedTools.length > 0 || hasVisibleBody) {
+            if (!Array.isArray(mutPrev.segments)) mutPrev.segments = [];
+            mutPrev.segments.push({
+              stepIndex: stepIdx,
+              ...(thinking ? { thinking } : {}),
+              toolStart: toolStartOffset,
+              toolCount: mappedTools.length,
+              ...(hasVisibleBody ? { hasContent: true } : {}),
+            });
+          }
+          if (content) mutPrev.content = content;
+          if (assistantAtts.length > 0) {
+            mutPrev.attachments = [...(mutPrev.attachments || []), ...assistantAtts];
+          }
+          mutPrev.isTurnFinal = Boolean(isTurnFinal);
+          mutPrev.stepIndex = stepIdx;
+          mutPrev.createdAt = createdAt || mutPrev.createdAt;
+          ownerIndex = lastIdx;
+        } else {
+          ownerIndex = state.mergedItems.length;
+          toolStartOffset = 0;
+          const initialSegments =
+            thinking || mappedTools.length > 0 || hasVisibleBody
+              ? [
+                  {
+                    stepIndex: stepIdx,
+                    ...(thinking ? { thinking } : {}),
+                    toolStart: 0,
+                    toolCount: mappedTools.length,
+                    ...(hasVisibleBody ? { hasContent: true } : {}),
+                  },
+                ]
+              : undefined;
+          state.mergedItems.push({
+            id: `step-${stepIdx}`,
+            stepIndex: stepIdx,
+            role: 'assistant',
+            origin: 'agent',
+            content,
+            ...(legacyContent !== null ? { legacyContent } : {}),
+            thinking: thinking || null,
+            toolCalls: mappedTools,
+            ...(hasVisibleBody ? { preContentToolCount: 0 } : {}),
+            ...(initialSegments ? { segments: initialSegments } : {}),
+            attachments: assistantAtts,
+            isTurnFinal,
+            createdAt,
+          });
+        }
+        state.pendingToolBatch = mappedTools.length > 0
+          ? { ownerIndex, toolStartOffset, meta: batchMeta, cursor: 0 }
+          : null;
+      } else if (step.type === 'GENERIC') {
+        const out = String(step.content || '').trim();
+        if (state.turnPendingTasks.size > 0 && out) {
+          for (const re of [
+            /Wait cancelled\s*\(\s*task\s+([^\s),]+)/gi,
+            /Task\s+(?:id\s+)?"([^"]+)"\s+(?:finished|failed|cancelled|canceled|killed|stopped|exited)/gi,
+            /\bTask\s+([0-9a-zA-Z_-]+\/task-\d+)\s+(?:finished|failed|cancelled|canceled|killed|stopped|exited)/gi,
+          ]) {
+            for (const match of out.matchAll(re)) {
+              if (match[1]) state.turnPendingTasks.delete(match[1]);
+            }
+          }
+        }
+        if (state.pendingToolBatch) {
+          if (state.lastAssistantStepIndex >= 0) {
+            state.hasNonBookkeepingStepAfterLastAssistant = true;
+          }
+          const batch = state.pendingToolBatch;
+          const toolIdx = batch.toolStartOffset + batch.cursor;
+          const ownerItem = state.mergedItems[batch.ownerIndex];
+          const existingTool = ownerItem?.toolCalls?.[toolIdx];
+          const targetMeta = batch.meta?.[batch.cursor] || { isDaemon: false };
+          if (existingTool) {
+            const mutOwner = ensureMutableItem(batch.ownerIndex);
+            const targetTool = mutOwner.toolCalls[toolIdx];
+            targetTool.outputPreview = out.slice(0, 600);
+            targetTool.status = step.status === 'ERROR' ? 'error' : 'done';
+            if (step.status !== 'ERROR') {
+              const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+              if (targetMeta.parsedFocus) {
+                state.activeFocus = targetMeta.parsedFocus;
+                if (stepMs > state.lastProgressUpdatedMs) state.lastProgressUpdatedMs = stepMs;
+              }
+              if (targetMeta.parsedSteps) {
+                state.taskSteps = targetMeta.parsedSteps;
+                if (stepMs > state.lastProgressUpdatedMs) state.lastProgressUpdatedMs = stepMs;
+              }
+            }
+            if (targetTool.name === 'ask_question' && step.status === 'DONE') {
+              state.unansweredQuestion = null;
+            }
+            if (targetTool.name === 'invoke_subagent') {
+              const convMatch = /conversationId["\s:=]+([0-9a-f-]{36})/i.exec(out);
+              if (convMatch) {
+                targetTool.subagentConversationId = convMatch[1];
+                const parsedMs = createdAt ? Date.parse(createdAt) : 0;
+                state.turnPendingSubagents.set(convMatch[1], Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : null);
+              }
+            }
+            const isAsyncBgTool =
+              targetTool.name === 'run_command' ||
+              targetTool.name === 'run_workflow' ||
+              targetTool.name === 'schedule';
+            if (!targetMeta.isDaemon && isAsyncBgTool) {
+              const bgTaskMatch = /^Tool is running as a background task with task id:\s*([^\s\n]+)/im.exec(out);
+              if (bgTaskMatch) {
+                const parsedMs = createdAt ? Date.parse(createdAt) : 0;
+                state.turnPendingTasks.set(bgTaskMatch[1], Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : null);
+              } else if (
+                step.status === 'RUNNING' &&
+                (targetTool.name === 'run_command' || targetTool.name === 'run_workflow')
+              ) {
+                const parsedMs = createdAt ? Date.parse(createdAt) : 0;
+                state.turnPendingTasks.set(`step-${stepIdx}`, Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : null);
+              }
+            }
+            batch.cursor += 1;
+          }
+        }
+      } else if (step.type === 'ERROR_MESSAGE' || step.status === 'ERROR') {
+        const errText = extractStepErrorText(step);
+        const isExplicitCancel = EXPLICIT_CANCEL_ERROR_RE.test(errText);
+        const isRetryAttempt = TRANSIENT_RETRY_ERROR_RE.test(errText);
+        const errCandidate = {
+          stepIdx,
+          text: errText,
+          createdAt,
+          isRetryAttempt,
+          isExplicitCancel,
+        };
+        // Explicit user cancel/interrupt or non-retry fatal status==='ERROR' commits immediately;
+        // transient API retries (`API error (attempt N)`) and non-cancel DONE error notices stay as
+        // a deferred candidate so same-turn recovery clears them cleanly without corrupting focus,
+        // preview, read cursors, or emitting transient red error bars.
+        const isImmediateTerminal = !isRetryAttempt && (isExplicitCancel || step.status === 'ERROR');
+        if (isImmediateTerminal) {
+          state.pendingError = null;
+          commitErrorToState(errCandidate);
+        } else {
+          state.pendingError = errCandidate;
+        }
+      }
+    }
+  }
+
+  #finalizeTranscriptState(state, mtimeMs) {
+    let lastPreview = '';
+    if (state.lastPreviewSource) {
+      if (state.cachedPreviewSource === state.lastPreviewSource) {
+        lastPreview = state.cachedPreviewValue;
+      } else {
+        const src = state.lastPreviewSource;
+        if (src.kind === 'literal') {
+          lastPreview = src.text;
+        } else if (src.collapseSpaces) {
+          lastPreview = stripInlineAttachmentMarkdown(src.text).replace(/\s+/g, ' ').slice(0, 140);
+        } else {
+          lastPreview = stripInlineAttachmentMarkdown(src.text).slice(0, 140);
+        }
+        state.cachedPreviewSource = src;
+        state.cachedPreviewValue = lastPreview;
+      }
+    }
+
+    let lastAssistantReplySig = '';
+    let lastAssistantLegacyImageReplySig = '';
+    if (state.lastAssistantSigMeta) {
+      if (state.cachedSigMeta === state.lastAssistantSigMeta) {
+        lastAssistantReplySig = state.cachedReplySig;
+        lastAssistantLegacyImageReplySig = state.cachedLegacyImageReplySig;
+      } else {
+        const meta = state.lastAssistantSigMeta;
+        if (meta.kind === 'assistant') {
+          lastAssistantReplySig = assistantReplySignature(meta.stepIdx, meta.content, meta.attCount);
+          lastAssistantLegacyImageReplySig = meta.legacyContent === null
+            ? ''
+            : assistantReplySignature(meta.stepIdx, meta.legacyContent, meta.attCount);
+        } else if (meta.kind === 'error') {
+          lastAssistantReplySig = errorReplySignature(meta.stepIdx, meta.content);
+          lastAssistantLegacyImageReplySig = '';
+        }
+        state.cachedSigMeta = meta;
+        state.cachedReplySig = lastAssistantReplySig;
+        state.cachedLegacyImageReplySig = lastAssistantLegacyImageReplySig;
+      }
+    }
+
+    let inferredWorkspace = null;
+    let bestScore = 0;
+    for (const [projPath, sc] of state.workspaceScores.entries()) {
+      if (sc > bestScore) {
+        bestScore = sc;
+        inferredWorkspace = projPath;
+      }
+    }
+
+    const nowMs = Date.now();
+    const pendingTaskStartedTimes = [...state.turnPendingTasks.values()].map((t) =>
+      Number.isFinite(t) && t > 0 ? t : mtimeMs
+    );
+    const pendingSubagentStartedTimes = [...state.turnPendingSubagents.values()].map((t) =>
+      Number.isFinite(t) && t > 0 ? t : mtimeMs
+    );
+    const pendingTaskCount = pendingTaskStartedTimes.filter((t) => nowMs - t < MAX_PENDING_TASK_AGE_MS).length;
+    const pendingSubagentCount = pendingSubagentStartedTimes.filter((t) => nowMs - t < MAX_PENDING_TASK_AGE_MS).length;
+    const hasPendingBackgroundTasks = pendingTaskCount > 0 || pendingSubagentCount > 0;
+
+    let lastAssistantReplyMs = state.hasMtimeFallbackReply
+      ? Math.max(state.rawLastAssistantReplyMs, mtimeMs)
+      : state.rawLastAssistantReplyMs;
+
+    const MAX_TURN_GENERATION_MS = 20 * 60 * 1000;
+    if (
+      state.lastAssistantStepIndex >= 0 &&
+      state.lastStepIndex === state.lastAssistantStepIndex &&
+      !state.hasNonBookkeepingStepAfterLastAssistant &&
+      mtimeMs > lastAssistantReplyMs &&
+      mtimeMs - lastAssistantReplyMs <= MAX_TURN_GENERATION_MS
+    ) {
+      lastAssistantReplyMs = mtimeMs;
+    }
+
+    return {
+      items: state.mergedItems.slice(),
+      firstUserText: state.firstUserText,
+      lastPreview,
+      lastTimestamp: state.lastTimestamp,
+      lastAssistantReplyMs,
+      lastAssistantStepIndex: state.lastAssistantStepIndex,
+      lastTriggerStepIndex: state.lastTriggerStepIndex,
+      lastNoReplyStepIndex: state.lastNoReplyStepIndex,
+      lastAssistantReplySig,
+      lastAssistantLegacyImageReplySig,
+      stepCount: state.stepCount,
+      lastStepIndex: state.lastStepIndex,
+      lastStepType: state.lastStepType,
+      inferredWorkspace,
+      detectedModelRaw: state.detectedModelRaw,
+      detectedModelMs: state.detectedModelMs,
+      detectedMode: state.detectedMode,
+      activeFocus: state.activeFocus,
+      taskSteps: state.taskSteps.slice(),
+      lastProgressUpdatedMs: state.lastProgressUpdatedMs,
+      unansweredQuestion: state.unansweredQuestion,
+      spawnedSubagents: state.spawnedSubagents.slice(),
+      hasPendingBackgroundTasks,
+      pendingTaskCount,
+      pendingSubagentCount,
+      pendingTaskStartedTimes,
+      pendingSubagentStartedTimes,
+      hasNonBookkeepingStepAfterLastAssistant: state.hasNonBookkeepingStepAfterLastAssistant,
+      pendingError: state.pendingError ? { ...state.pendingError } : null,
+      mtimeMs,
+    };
+  }
+
   parseTranscript(convDir) {
     const emptyResult = {
       items: [],
@@ -1171,6 +2674,8 @@ export class BrainScanner {
       lastTimestamp: null,
       lastAssistantReplyMs: 0,
       lastAssistantStepIndex: -1,
+      lastTriggerStepIndex: -1,
+      lastNoReplyStepIndex: -1,
       lastAssistantReplySig: '',
       lastAssistantLegacyImageReplySig: '',
       stepCount: 0,
@@ -1190,483 +2695,157 @@ export class BrainScanner {
       pendingSubagentCount: 0,
       pendingTaskStartedTimes: [],
       pendingSubagentStartedTimes: [],
+      hasNonBookkeepingStepAfterLastAssistant: false,
+      pendingError: null,
       mtimeMs: 0,
     };
-    const tPath = this.findTranscriptPath(convDir);
-    if (!tPath) return emptyResult;
-    let st;
+    const found = this.#findTranscriptWithStat(convDir);
+    if (!found) return emptyResult;
+    const { tPath, st } = found;
+    const size = Number(st.size);
+    const mtimeMs = Number(st.mtimeNs) / 1e6;
+
+    const cached = this.transcriptCache.get(tPath);
+    if (
+      cached &&
+      cached.ino === st.ino &&
+      cached.dev === st.dev &&
+      cached.mtimeNs === st.mtimeNs &&
+      cached.size === size
+    ) {
+      return cached.parsed;
+    }
+
+    // Fast path: incremental byte-offset tail parse for append-only growth!
+    if (
+      cached &&
+      cached.state &&
+      cached.committedOffset > 0 &&
+      cached.ino === st.ino &&
+      cached.dev === st.dev &&
+      size > cached.committedOffset
+    ) {
+      const prevOff = cached.committedOffset;
+      const tailLen = cached.tailSig.length;
+      const deltaLen = size - prevOff;
+      let canIncremental = true;
+      let tailAndDeltaBuf = null;
+      let fd = -1;
+      try {
+        fd = openSync(tPath, 'r');
+        const headBuf = Buffer.allocUnsafe(cached.headSig.length);
+        if (!readExactAt(fd, headBuf, headBuf.length, 0) || !headBuf.equals(cached.headSig)) {
+          canIncremental = false;
+        }
+        if (canIncremental && cached.midSig) {
+          const midBuf = Buffer.allocUnsafe(cached.midSig.length);
+          if (!readExactAt(fd, midBuf, midBuf.length, cached.midOffset) || !midBuf.equals(cached.midSig)) {
+            canIncremental = false;
+          }
+        }
+        if (canIncremental) {
+          tailAndDeltaBuf = Buffer.allocUnsafe(tailLen + deltaLen);
+          if (
+            !readExactAt(fd, tailAndDeltaBuf, tailLen + deltaLen, prevOff - tailLen) ||
+            !tailAndDeltaBuf.subarray(0, tailLen).equals(cached.tailSig)
+          ) {
+            canIncremental = false;
+          }
+        }
+      } catch {
+        canIncremental = false;
+      } finally {
+        if (fd !== -1) {
+          try {
+            closeSync(fd);
+          } catch {
+            // Ignore close error
+          }
+        }
+      }
+
+      if (canIncremental && tailAndDeltaBuf) {
+        const deltaBuf = tailAndDeltaBuf.subarray(tailLen);
+        const lastNl = deltaBuf.lastIndexOf(0x0a);
+        if (lastNl >= 0) {
+          const committedSlice = deltaBuf.subarray(0, lastNl + 1);
+          this.#consumeTranscriptBuffer(cached.state, committedSlice, convDir, true);
+          cached.committedOffset = prevOff + lastNl + 1;
+          const totalAvail = tailLen + lastNl + 1;
+          const newTailLen = Math.min(SIG_EDGE_BYTES, cached.committedOffset, totalAvail);
+          cached.tailSig = Buffer.from(tailAndDeltaBuf.subarray(totalAvail - newTailLen, totalAvail));
+        }
+
+        let finalState = cached.state;
+        if (lastNl < deltaBuf.length - 1) {
+          const trailingSlice = deltaBuf.subarray(lastNl + 1);
+          finalState = this.#cloneTranscriptState(cached.state);
+          this.#consumeTranscriptBuffer(finalState, trailingSlice, convDir, true);
+        }
+
+        const parsed = this.#finalizeTranscriptState(finalState, mtimeMs);
+        cached.mtimeNs = st.mtimeNs;
+        cached.size = size;
+        cached.parsed = parsed;
+        this.incrementalParseHits += 1;
+        return parsed;
+      }
+    }
+
+    // Full parse path (cold load, truncation, rotation, inode swap, or in-place rewrite)
+    let fullBuf;
     try {
-      st = statSync(tPath);
+      fullBuf = readFileSync(tPath);
     } catch {
       return emptyResult;
     }
+    this.fullParseCount += 1;
+    const state = this.#createTranscriptState();
+    const lastNl = fullBuf.lastIndexOf(0x0a);
+    let committedOffset = 0;
+    let headSig = null;
+    let midOffset = -1;
+    let midSig = null;
+    let tailSig = null;
 
-    const cacheKey = `${st.mtimeMs}:${st.size}`;
-    const cached = this.transcriptCache.get(tPath);
-    if (cached && cached.key === cacheKey) return cached.parsed;
-
-    const rawText = readFileSync(tPath, 'utf-8');
-    const lines = rawText.split('\n');
-    const items = [];
-    const spawnedSubagents = [];
-    const turnPendingTasks = new Map(); // taskId -> startedAtMs
-    const turnPendingSubagents = new Map(); // subagentConvId -> startedAtMs
-    let firstUserText = '';
-    let lastPreview = '';
-    let lastTimestamp = null;
-    let lastAssistantReplyMs = 0;
-    let lastAssistantStepIndex = -1;
-    let lastAssistantReplySig = '';
-    let lastAssistantLegacyImageReplySig = '';
-    let hasNonBookkeepingStepAfterLastAssistant = false;
-    let stepCount = 0;
-    let lastStepIndex = null;
-    let lastStepType = null;
-    let detectedModelRaw = null;
-    let detectedModelMs = 0;
-    let detectedMode = null;
-    let activeFocus = null;
-    let taskSteps = [];
-    let lastProgressUpdatedMs = 0;
-    let unansweredQuestion = null;
-    let pendingToolBatch = null;
-    const workspaceScores = new Map();
-    const candidateRoots = [this.projectsRoot];
-    const homeProjects = join(homedir(), 'Projects');
-    if (!candidateRoots.includes(homeProjects)) candidateRoots.push(homeProjects);
-
-    const scoreTextForProjects = (str, weight) => {
-      if (!str || typeof str !== 'string') return;
-      for (const root of candidateRoots) {
-        const prefix = root + sep;
-        let idx = str.indexOf(prefix);
-        while (idx !== -1) {
-          const rest = str.slice(idx + prefix.length);
-          const projName = rest.split(/[/\s"'`\\]/)[0];
-          if (projName && !projName.startsWith('.')) {
-            const fullProj = join(root, projName);
-            workspaceScores.set(fullProj, (workspaceScores.get(fullProj) || 0) + weight);
-          }
-          idx = str.indexOf(prefix, idx + prefix.length);
-        }
-      }
-    };
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let step;
-      try {
-        step = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-      stepCount++;
-      const stepIdx = typeof step.step_index === 'number' ? step.step_index : stepCount - 1;
-      lastStepIndex = stepIdx;
-      const createdAt = step.created_at || null;
-      if (createdAt) lastTimestamp = createdAt;
-      lastStepType = step.type || null;
-
-      if (step.type === 'USER_INPUT') {
-        if (lastAssistantStepIndex >= 0) {
-          hasNonBookkeepingStepAfterLastAssistant = true;
-        }
-        pendingToolBatch = null;
-        unansweredQuestion = null;
-        activeFocus = null;
-        taskSteps = [];
-        turnPendingTasks.clear();
-        turnPendingSubagents.clear();
-        const rawContent = step.content || '';
-        const settings = extractSettingsChanges(rawContent);
-        if (settings.modelName) {
-          detectedModelRaw = settings.modelName;
-          const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
-          if (stepMs > detectedModelMs) detectedModelMs = stepMs;
-        }
-        const desktopAtts = extractDesktopAttachments(step);
-        const text = stripUserWrapper(rawContent);
-        if (!text && desktopAtts.length === 0) continue;
-        if (text) scoreTextForProjects(text, 2);
-        if (!firstUserText && text) firstUserText = text;
-        lastPreview = stripInlineAttachmentMarkdown(text || `[附件] ${desktopAtts.map((a) => a.name).join('、')}`).slice(0, 140);
-
-        // Deduplicate if `[AntigravityZ_USER_PROMPT]` SYSTEM_MESSAGE arrived right before USER_INPUT
-        const prevItem = items[items.length - 1];
-        if (
-          prevItem &&
-          prevItem.role === 'user' &&
-          prevItem.origin === 'ios' &&
-          isSameUserTurnText(prevItem.content, text)
-        ) {
-          prevItem.stepIndex = stepIdx;
-          prevItem.createdAt = createdAt || prevItem.createdAt;
-          if (desktopAtts.length > 0 && (!prevItem.attachments || prevItem.attachments.length === 0)) {
-            prevItem.attachments = desktopAtts;
-          }
-          continue;
-        }
-
-        items.push({
-          id: `step-${stepIdx}`,
-          stepIndex: stepIdx,
-          role: 'user',
-          origin: step.source === 'USER_EXPLICIT' ? 'desktop' : 'ios',
-          content: text,
-          thinking: null,
-          toolCalls: [],
-          attachments: desktopAtts,
-          createdAt,
-        });
-      } else if (step.type === 'SYSTEM_MESSAGE') {
-        const sysContent = String(step.content || '');
-        const mobile = extractMobilePrompt(sysContent);
-        if (mobile && mobile.text) {
-          if (lastAssistantStepIndex >= 0) {
-            hasNonBookkeepingStepAfterLastAssistant = true;
-          }
-          pendingToolBatch = null;
-          unansweredQuestion = null;
-          activeFocus = null;
-          taskSteps = [];
-          turnPendingTasks.clear();
-          turnPendingSubagents.clear();
-          if (mobile.mode) detectedMode = mobile.mode;
-          if (!firstUserText && !mobile.isControlOnly) firstUserText = mobile.text;
-          lastPreview = stripInlineAttachmentMarkdown(mobile.text).slice(0, 140);
-
-          // Deduplicate when PreInvocation hook injected `USER_INPUT` right BEFORE `[AntigravityZ_USER_PROMPT]` SYSTEM_MESSAGE!
-          const prevItem = items[items.length - 1];
-          if (
-            prevItem &&
-            prevItem.role === 'user' &&
-            isSameUserTurnText(prevItem.content, mobile.text)
-          ) {
-            if (mobile.clientMessageId) {
-              prevItem.id = mobile.clientMessageId;
-            }
-            prevItem.origin = 'ios';
-            prevItem.content = mobile.text;
-            prevItem.stepIndex = stepIdx;
-            prevItem.createdAt = createdAt || prevItem.createdAt;
-            continue;
-          }
-
-          items.push({
-            id: mobile.clientMessageId || `step-${stepIdx}`,
-            stepIndex: stepIdx,
-            role: 'user',
-            origin: 'ios',
-            content: mobile.text,
-            thinking: null,
-            toolCalls: [],
-            attachments: [],
-            createdAt,
-          });
-        } else {
-          // Track completion of background tasks & subagents launched during the active turn
-          const senderMatch = /\bsender=([^\s\n]+)/.exec(sysContent);
-          if (senderMatch) {
-            turnPendingTasks.delete(senderMatch[1]);
-            turnPendingSubagents.delete(senderMatch[1]);
-          }
-          const taskDoneMatch =
-            /Task id "([^"]+)"\s+(?:finished|failed|cancelled|canceled|killed|stopped|exited)/i.exec(sysContent);
-          if (taskDoneMatch) {
-            turnPendingTasks.delete(taskDoneMatch[1]);
-          }
-        }
-      } else if (step.type === 'PLANNER_RESPONSE') {
-        if (typeof step.model === 'string' && step.model.trim()) {
-          detectedModelRaw = step.model.trim();
-          const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
-          if (stepMs > detectedModelMs) detectedModelMs = stepMs;
-        }
-        const rawToolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-        const cleanVal = (v) => String(v ?? '').replace(/^"|"$/g, '').trim();
-        const batchMeta = [];
-        const mappedTools = rawToolCalls.map((tc, i) => {
-          const args = tc?.args || {};
-          const tName = tc?.name || 'tool';
-          const rawDaemon = args.IsDaemon;
-          const isDaemon = rawDaemon === true || cleanVal(rawDaemon).toLowerCase() === 'true';
-          const parsedFocus = tName === 'update_focus' ? parseUpdateFocusArgs(args) : null;
-          const parsedSteps = tName === 'update_steps' ? parseUpdateStepsArgs(args) : null;
-          batchMeta.push({ isDaemon, parsedFocus, parsedSteps });
-          const cleanPath = cleanVal(args.Path);
-          const weight = (tName === 'write_file' || tName === 'edit_file') ? 5 : (tName === 'run_command' ? 3 : 1);
-          scoreTextForProjects(cleanPath, weight);
-          if (args.CommandLine) scoreTextForProjects(String(args.CommandLine), 3);
-
-          if (tName === 'manage_task' && cleanVal(args.Action) === 'kill') {
-            const killId = cleanVal(args.TaskId);
-            if (killId) turnPendingTasks.delete(killId);
-          }
-          if (tName === 'manage_subagents') {
-            const act = cleanVal(args.Action);
-            if (act === 'kill_all') {
-              turnPendingSubagents.clear();
-            } else if (act === 'kill' && Array.isArray(args.ConversationIds)) {
-              for (const cid of args.ConversationIds) {
-                turnPendingSubagents.delete(cleanVal(cid));
-              }
-            }
-          }
-
-          if (tName === 'ask_question') {
-            const parsedQ = parseAskQuestionArgs(args);
-            if (parsedQ) {
-              unansweredQuestion = {
-                id: tc?.id || `ask-${stepIdx}-${i}`,
-                kind: 'question',
-                title: '等待你的确认',
-                prompt: parsedQ.question,
-                options: parsedQ.options,
-                multiSelect: parsedQ.multiSelect,
-                questions: parsedQ.questions,
-              };
-            }
-          }
-          if (tName === 'invoke_subagent') {
-            spawnedSubagents.push({
-              role: cleanVal(args.Role || 'Subagent'),
-              typeName: cleanVal(args.TypeName || 'subagent'),
-            });
-          }
-          return {
-            id: tc?.id || `tc-${stepIdx}-${i}`,
-            name: tName,
-            summary: summarizeToolArgs(tName, args),
-            status: 'done',
-            outputPreview: '',
-          };
-        });
-
-        const rawAssistantContent = typeof step.content === 'string' ? step.content.trim() : '';
-        const { cleanedContent: content, legacyContent, attachments: assistantAtts } = extractAssistantInlineImages(
-          rawAssistantContent,
-          convDir,
-          step.media
-        );
-        const thinking = typeof step.thinking === 'string' ? step.thinking.trim() : '';
-        if (content || assistantAtts.length > 0) {
-          const replyMs = createdAt ? Date.parse(createdAt) : 0;
-          const effectiveReplyMs = Number.isFinite(replyMs) && replyMs > 0 ? replyMs : st.mtimeMs;
-          if (effectiveReplyMs > lastAssistantReplyMs) {
-            lastAssistantReplyMs = effectiveReplyMs;
-          }
-          if (stepIdx >= lastAssistantStepIndex) {
-            lastAssistantStepIndex = stepIdx;
-            lastAssistantReplySig = assistantReplySignature(stepIdx, content, assistantAtts.length);
-            lastAssistantLegacyImageReplySig = legacyContent === null ? '' : assistantReplySignature(stepIdx, legacyContent, assistantAtts.length);
-            hasNonBookkeepingStepAfterLastAssistant = false;
-          }
-        } else if (mappedTools.length > 0 && lastAssistantStepIndex >= 0) {
-          hasNonBookkeepingStepAfterLastAssistant = true;
-        }
-        const { displayContent, leakedTail } = sanitizeAssistantLeakedTail(content);
-        if (displayContent) {
-          lastPreview = stripInlineAttachmentMarkdown(displayContent).replace(/\s+/g, ' ').slice(0, 140);
-        } else if (assistantAtts.length > 0) {
-          lastPreview = stripInlineAttachmentMarkdown(`[图片] ${assistantAtts.map((a) => a.name).join('、')}`).slice(0, 140);
-        } else if (leakedTail !== null) {
-          lastPreview = LEAKED_ASSISTANT_PREVIEW_FALLBACK;
-        }
-
-        const isTurnFinal = mappedTools.length === 0 && (Boolean(content) || assistantAtts.length > 0);
-        if (isTurnFinal) {
-          activeFocus = null;
-        }
-        const assistantItem = {
-          id: `step-${stepIdx}`,
-          stepIndex: stepIdx,
-          role: 'assistant',
-          origin: 'agent',
-          content,
-          ...(legacyContent !== null ? { legacyContent } : {}),
-          thinking: thinking || null,
-          toolCalls: mappedTools,
-          attachments: assistantAtts,
-          isTurnFinal,
-          createdAt,
-        };
-        items.push(assistantItem);
-        pendingToolBatch = mappedTools.length > 0 ? { tools: mappedTools, meta: batchMeta, cursor: 0 } : null;
-      } else if (step.type === 'GENERIC') {
-        const out = String(step.content || '').trim();
-        for (const re of [
-          /Wait cancelled\s*\(\s*task\s+([^\s),]+)/gi,
-          /Task\s+(?:id\s+)?"([^"]+)"\s+(?:finished|failed|cancelled|canceled|killed|stopped|exited)/gi,
-          /\bTask\s+([0-9a-zA-Z_-]+\/task-\d+)\s+(?:finished|failed|cancelled|canceled|killed|stopped|exited)/gi,
-        ]) {
-          for (const match of out.matchAll(re)) {
-            if (match[1]) turnPendingTasks.delete(match[1]);
-          }
-        }
-        if (pendingToolBatch) {
-          if (lastAssistantStepIndex >= 0) {
-            hasNonBookkeepingStepAfterLastAssistant = true;
-          }
-          const targetTool = pendingToolBatch.tools[pendingToolBatch.cursor];
-          const targetMeta = pendingToolBatch.meta?.[pendingToolBatch.cursor] || { isDaemon: false };
-          if (targetTool) {
-            targetTool.outputPreview = out.slice(0, 600);
-            targetTool.status = step.status === 'ERROR' ? 'error' : 'done';
-            if (step.status !== 'ERROR') {
-              const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
-              if (targetMeta.parsedFocus) {
-                activeFocus = targetMeta.parsedFocus;
-                if (stepMs > lastProgressUpdatedMs) lastProgressUpdatedMs = stepMs;
-              }
-              if (targetMeta.parsedSteps) {
-                taskSteps = targetMeta.parsedSteps;
-                if (stepMs > lastProgressUpdatedMs) lastProgressUpdatedMs = stepMs;
-              }
-            }
-            if (targetTool.name === 'ask_question' && step.status === 'DONE') {
-              unansweredQuestion = null;
-            }
-            const convMatch = /conversationId["\s:=]+([0-9a-f-]{36})/i.exec(out);
-            if (convMatch && targetTool.name === 'invoke_subagent') {
-              targetTool.subagentConversationId = convMatch[1];
-              const startedMs = createdAt ? Date.parse(createdAt) || st.mtimeMs : st.mtimeMs;
-              turnPendingSubagents.set(convMatch[1], startedMs);
-            }
-            const isAsyncBgTool =
-              targetTool.name === 'run_command' ||
-              targetTool.name === 'run_workflow' ||
-              targetTool.name === 'schedule';
-            if (!targetMeta.isDaemon && isAsyncBgTool) {
-              const bgTaskMatch = /^Tool is running as a background task with task id:\s*([^\s\n]+)/im.exec(out);
-              if (bgTaskMatch) {
-                const startedMs = createdAt ? Date.parse(createdAt) || st.mtimeMs : st.mtimeMs;
-                turnPendingTasks.set(bgTaskMatch[1], startedMs);
-              } else if (
-                step.status === 'RUNNING' &&
-                (targetTool.name === 'run_command' || targetTool.name === 'run_workflow')
-              ) {
-                const startedMs = createdAt ? Date.parse(createdAt) || st.mtimeMs : st.mtimeMs;
-                turnPendingTasks.set(`step-${stepIdx}`, startedMs);
-              }
-            }
-            pendingToolBatch.cursor++;
-          }
-        }
-      } else if (step.type === 'ERROR_MESSAGE' || step.status === 'ERROR') {
-        activeFocus = null;
-        const errText = String(step.content || '执行过程中出现错误').trim();
-        lastPreview = stripInlineAttachmentMarkdown(errText).slice(0, 140);
-        const errMs = createdAt ? Date.parse(createdAt) : 0;
-        const effectiveErrMs = Number.isFinite(errMs) && errMs > 0 ? errMs : st.mtimeMs;
-        if (effectiveErrMs > lastAssistantReplyMs) {
-          lastAssistantReplyMs = effectiveErrMs;
-        }
-        if (stepIdx >= lastAssistantStepIndex) {
-          lastAssistantStepIndex = stepIdx;
-          lastAssistantReplySig = `${stepIdx}:err:${errText.length}:${replyDigest(errText)}`;
-          lastAssistantLegacyImageReplySig = '';
-          hasNonBookkeepingStepAfterLastAssistant = false;
-        }
-        items.push({
-          id: `step-${stepIdx}`,
-          stepIndex: stepIdx,
-          role: 'error',
-          origin: 'system',
-          content: errText,
-          thinking: null,
-          toolCalls: [],
-          createdAt,
-        });
+    if (lastNl >= 0) {
+      committedOffset = lastNl + 1;
+      this.#consumeTranscriptBuffer(state, fullBuf.subarray(0, committedOffset), convDir, false);
+      const headLen = Math.min(SIG_EDGE_BYTES, committedOffset);
+      headSig = Buffer.from(fullBuf.subarray(0, headLen));
+      const tailLen = Math.min(SIG_EDGE_BYTES, committedOffset);
+      tailSig = Buffer.from(fullBuf.subarray(committedOffset - tailLen, committedOffset));
+      if (committedOffset > SIG_EDGE_BYTES * 2) {
+        midOffset = Math.floor(committedOffset / 2) - Math.floor(SIG_MID_BYTES / 2);
+        midSig = Buffer.from(fullBuf.subarray(midOffset, midOffset + SIG_MID_BYTES));
       }
     }
 
-    const mergedItems = [];
-    for (const item of items) {
-      const prev = mergedItems[mergedItems.length - 1];
-      if (
-        prev &&
-        prev.role === 'assistant' &&
-        item.role === 'assistant' &&
-        !prev.content &&
-        (!prev.attachments || prev.attachments.length === 0)
-      ) {
-        if (item.thinking) {
-          prev.thinking = prev.thinking ? `${prev.thinking}\n\n${item.thinking}` : item.thinking;
-        }
-        prev.toolCalls.push(...item.toolCalls);
-        if (item.content) prev.content = item.content;
-        if (Array.isArray(item.attachments) && item.attachments.length > 0) {
-          prev.attachments = [...(prev.attachments || []), ...item.attachments];
-        }
-        prev.isTurnFinal = Boolean(item.isTurnFinal);
-        prev.stepIndex = item.stepIndex;
-        prev.createdAt = item.createdAt || prev.createdAt;
+    let finalState = state;
+    if (committedOffset < fullBuf.length) {
+      const trailing = fullBuf.subarray(committedOffset);
+      if (committedOffset > 0) {
+        finalState = this.#cloneTranscriptState(state);
+        this.#consumeTranscriptBuffer(finalState, trailing, convDir, true);
       } else {
-        mergedItems.push({
-          ...item,
-          toolCalls: [...item.toolCalls],
-          attachments: Array.isArray(item.attachments) ? [...item.attachments] : [],
-        });
+        this.#consumeTranscriptBuffer(finalState, trailing, convDir, false);
       }
     }
 
-    let inferredWorkspace = null;
-    let bestScore = 0;
-    for (const [projPath, sc] of workspaceScores.entries()) {
-      if (sc > bestScore) {
-        bestScore = sc;
-        inferredWorkspace = projPath;
-      }
-    }
-
-    const nowMs = Date.now();
-    const pendingTaskStartedTimes = [...turnPendingTasks.values()].map((t) => (Number.isFinite(t) && t > 0 ? t : st.mtimeMs));
-    const pendingSubagentStartedTimes = [...turnPendingSubagents.values()].map((t) => (Number.isFinite(t) && t > 0 ? t : st.mtimeMs));
-    const pendingTaskCount = pendingTaskStartedTimes.filter((t) => nowMs - t < MAX_PENDING_TASK_AGE_MS).length;
-    const pendingSubagentCount = pendingSubagentStartedTimes.filter((t) => nowMs - t < MAX_PENDING_TASK_AGE_MS).length;
-    const hasPendingBackgroundTasks = pendingTaskCount > 0 || pendingSubagentCount > 0;
-
-    const MAX_TURN_GENERATION_MS = 20 * 60 * 1000;
-    if (
-      lastAssistantStepIndex >= 0 &&
-      lastStepIndex === lastAssistantStepIndex &&
-      !hasNonBookkeepingStepAfterLastAssistant &&
-      st.mtimeMs > lastAssistantReplyMs &&
-      st.mtimeMs - lastAssistantReplyMs <= MAX_TURN_GENERATION_MS
-    ) {
-      lastAssistantReplyMs = st.mtimeMs;
-    }
-
-    const parsed = {
-      items: mergedItems,
-      firstUserText,
-      lastPreview,
-      lastTimestamp,
-      lastAssistantReplyMs,
-      lastAssistantStepIndex,
-      lastAssistantReplySig,
-      lastAssistantLegacyImageReplySig,
-      stepCount,
-      lastStepIndex,
-      lastStepType,
-      inferredWorkspace,
-      detectedModelRaw,
-      detectedModelMs,
-      detectedMode,
-      activeFocus,
-      taskSteps,
-      lastProgressUpdatedMs,
-      unansweredQuestion,
-      spawnedSubagents,
-      hasPendingBackgroundTasks,
-      pendingTaskCount,
-      pendingSubagentCount,
-      pendingTaskStartedTimes,
-      pendingSubagentStartedTimes,
-      mtimeMs: st.mtimeMs,
-    };
-    this.transcriptCache.set(tPath, { key: cacheKey, parsed });
+    const parsed = this.#finalizeTranscriptState(finalState, mtimeMs);
+    this.transcriptCache.set(tPath, {
+      ino: st.ino,
+      dev: st.dev,
+      mtimeNs: st.mtimeNs,
+      size: fullBuf.length,
+      committedOffset,
+      headSig,
+      midOffset,
+      midSig,
+      tailSig,
+      state: committedOffset > 0 ? state : null,
+      parsed,
+    });
     return parsed;
   }
 
@@ -1790,23 +2969,24 @@ export class BrainScanner {
   }
 
   readAuthoritativeStepsState(convId, convDir, inFlight = null) {
-    if (!convDir) return { hasDb: false, waiting: null };
+    if (!convDir) return { hasDb: false, waiting: null, tailError: null };
     const appDataDir = resolvePath(convDir, '..', '..');
     const dbPath = join(appDataDir, 'conversations', `${convId}.db`);
-    if (!existsSync(dbPath)) return { hasDb: false, waiting: null };
+    const dbStat = statBigIntSafe(dbPath);
+    if (!dbStat) return { hasDb: false, waiting: null, tailError: null };
 
     try {
       const now = Date.now();
-      const dbStat = statSync(dbPath);
-      const walPath = `${dbPath}-wal`;
-      const walStat = existsSync(walPath) ? statSync(walPath) : null;
-      const cacheKey = `${dbStat.mtimeMs}:${dbStat.size}:${walStat?.mtimeMs || 0}:${walStat?.size || 0}`;
+      const walStat = statBigIntSafe(`${dbPath}-wal`);
+      const cacheKey = `${dbStat.ino}:${dbStat.mtimeNs}:${dbStat.size}:${walStat?.ino || 0}:${walStat?.mtimeNs || 0}:${walStat?.size || 0}`;
+      const inFlightId = inFlight?.id || null;
       const cached = this.convStepsDbCache.get(dbPath);
-      if (cached && cached.key === cacheKey && now - cached.checkedAt < 450) {
-        return { hasDb: true, waiting: cached.waiting };
+      if (cached && cached.key === cacheKey && (cached.waiting === null || cached.inFlightId === inFlightId)) {
+        return { hasDb: true, waiting: cached.waiting, tailError: cached.tailError ?? null };
       }
 
       let waiting = null;
+      let tailError = null;
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
         // 1. Authoritative WAITING (status = 9): permission prompt or waiting question
@@ -1840,6 +3020,7 @@ export class BrainScanner {
         // 2. Active ask_question steps live in status = 1 (PENDING) or 2 (RUNNING) while
         // waiting for the user to select an answer in the Antigravity UI! Detect immediately
         // BEFORE the user submits, instead of waiting for post-submit transcript flush.
+        let activeQueryFailed = false;
         if (!waiting) {
           let activeRows = [];
           try {
@@ -1853,6 +3034,7 @@ export class BrainScanner {
               )
               .all();
           } catch {
+            activeQueryFailed = true;
             activeRows = [];
           }
           for (const activeRow of activeRows) {
@@ -1866,21 +3048,168 @@ export class BrainScanner {
             }
           }
         }
+        if (!waiting && activeQueryFailed) {
+          return { hasDb: false, waiting: null, tailError: null };
+        }
+
+        // 3. Fallback for terminal ERROR_MESSAGE rows (step_type = 17) that Desktop failed to
+        // flush into transcript.jsonl / transcript_full.jsonl. Only examine the strictly latest
+        // row so historical recovered errors are never re-surfaced.
+        try {
+          const tailRow = db
+            .prepare(
+              `SELECT idx, step_type, status, metadata, error_details, step_payload
+               FROM steps
+               ORDER BY idx DESC
+               LIMIT 1`
+            )
+            .get();
+          if (tailRow && tailRow.step_type === 17 && (tailRow.status == null || tailRow.status === 3 || tailRow.status === 4)) {
+            tailError = extractTailErrorDetailsFromRow(tailRow);
+          }
+        } catch {
+          // Minimal fixture DBs may omit step_type/metadata/error_details; ignore safely.
+        }
       } finally {
         db.close();
       }
-      this.convStepsDbCache.set(dbPath, { key: cacheKey, checkedAt: now, waiting });
-      return { hasDb: true, waiting };
+      this.convStepsDbCache.set(dbPath, { key: cacheKey, inFlightId, checkedAt: now, waiting, tailError });
+      return { hasDb: true, waiting, tailError };
     } catch {
-      return { hasDb: false, waiting: null };
+      return { hasDb: false, waiting: null, tailError: null };
     }
+  }
+
+  #questionInteractionSignature(interaction) {
+    if (!interaction || interaction.kind !== 'question') return '';
+    if (Array.isArray(interaction.questions) && interaction.questions.length > 0) {
+      return JSON.stringify(
+        interaction.questions.map((q) => [
+          String(q?.question || '').trim(),
+          Array.isArray(q?.options) ? q.options.map((o) => String(o || '').trim()) : [],
+          Boolean(q?.multiSelect),
+        ])
+      );
+    }
+    return JSON.stringify([
+      String(interaction.prompt || '').trim(),
+      Array.isArray(interaction.options) ? interaction.options.map((o) => String(o || '').trim()) : [],
+      Boolean(interaction.multiSelect),
+    ]);
+  }
+
+  markInteractionAnsweredOnMobile(convId, interaction, answerText = '', { knownStepId = null } = {}) {
+    if (!convId || !interaction || interaction.kind !== 'question') return;
+    const rawId = String(interaction.id || '');
+    const expectedPrompt = String(interaction.prompt || '').trim();
+    const expectedSig = this.#questionInteractionSignature(interaction);
+    let stepId = /^ask-step-\d+$/.test(rawId)
+      ? rawId
+      : (knownStepId && /^ask-step-\d+$/.test(String(knownStepId)) ? String(knownStepId) : null);
+    if (!stepId) {
+      // Probe live SQLite step ID ONLY when its prompt & questions signature match the answered interaction,
+      // so we never accidentally bind to a brand-new question that appeared during the send!
+      const convDir = this.convDirById.get(convId) || null;
+      if (convDir) {
+        const dbState = this.readAuthoritativeStepsState(convId, convDir, null);
+        const w = dbState.waiting;
+        if (
+          w?.kind === 'question' &&
+          /^ask-step-\d+$/.test(String(w.id || '')) &&
+          String(w.prompt || '').trim() === expectedPrompt &&
+          this.#questionInteractionSignature(w) === expectedSig
+        ) {
+          stepId = w.id;
+        }
+      }
+    }
+    this.answeredInteractions.set(convId, {
+      id: rawId,
+      stepId,
+      prompt: expectedPrompt,
+      questionsSig: expectedSig,
+      answerPreview: String(answerText || '').trim().slice(0, 240),
+      answeredAtMs: Date.now(),
+    });
+  }
+
+  #decoratePendingInteraction(
+    convId,
+    interaction,
+    { allowClearOnNull = true, allowClearOnMismatch = true } = {}
+  ) {
+    if (!interaction) {
+      if (allowClearOnNull) {
+        this.answeredInteractions.delete(convId);
+      }
+      return null;
+    }
+    if (interaction.kind !== 'question') return interaction;
+    const record = this.answeredInteractions.get(convId);
+    if (!record) return interaction;
+    const curId = String(interaction.id || '');
+    const curIsStepId = /^ask-step-\d+$/.test(curId);
+    // Exact pinned SQLite step match never expires while that exact step remains open in SQLite.
+    const pinnedStepMatches = Boolean(record.stepId && curIsStepId && record.stepId === curId);
+    if (!pinnedStepMatches && Date.now() - record.answeredAtMs > 2 * 60 * 60 * 1000) {
+      if (allowClearOnMismatch) {
+        this.answeredInteractions.delete(convId);
+      }
+      return interaction;
+    }
+    // If we already know the authoritative SQLite step ID (`ask-step-<idx>`) for the answered
+    // question and SQLite moved straight to a DIFFERENT `ask-step-<idx>` without an intervening
+    // null scan, they are guaranteed distinct prompts — NEVER inherit the old answer even if
+    // the wording and options are identical!
+    if (record.stepId && curIsStepId && record.stepId !== curId) {
+      if (allowClearOnMismatch) {
+        this.answeredInteractions.delete(convId);
+      }
+      return interaction;
+    }
+    // Distinct hook IDs (`tc-ask-1` vs `tc-ask-2`) on the same turn must not collide by text alone.
+    const recordIsHookId = Boolean(record.id && !/^ask-step-\d+$/.test(record.id));
+    const curIsHookId = Boolean(curId && !curIsStepId);
+    if (recordIsHookId && curIsHookId && record.id !== curId) {
+      if (allowClearOnMismatch) {
+        this.answeredInteractions.delete(convId);
+      }
+      return interaction;
+    }
+    const idMatches = pinnedStepMatches || Boolean(record.id && curId && record.id === curId);
+    const normPrompt = String(interaction.prompt || '').trim();
+    const curSig = this.#questionInteractionSignature(interaction);
+    const contentMatches = Boolean(
+      !record.stepId &&
+      record.prompt &&
+      normPrompt &&
+      record.prompt === normPrompt &&
+      (!record.questionsSig || !curSig || record.questionsSig === curSig)
+    );
+    if (idMatches || contentMatches) {
+      if (curIsStepId && !record.stepId) {
+        // Bridge hook inFlight ID -> authoritative SQLite step ID and pin it permanently for this turn.
+        record.stepId = curId;
+      }
+      return {
+        ...interaction,
+        answeredOnMobile: true,
+        answeredPreview: record.answerPreview || null,
+      };
+    }
+    // A brand-new distinct ask_question replaced the previous one; drop the stale answered record
+    // ONLY on authoritative reads so non-authoritative transcript/search scans never erase state.
+    if (allowClearOnMismatch) {
+      this.answeredInteractions.delete(convId);
+    }
+    return interaction;
   }
 
   resolvePendingInteraction(convId, parsedTranscript, convDir = null) {
     const inFlight = this.inFlightTools.get(convId);
     if (inFlight) {
       if (inFlight.askQuestion) {
-        return {
+        return this.#decoratePendingInteraction(convId, {
           id: inFlight.id,
           kind: 'question',
           title: '等待你的确认',
@@ -1888,7 +3217,7 @@ export class BrainScanner {
           options: inFlight.askQuestion.options,
           multiSelect: inFlight.askQuestion.multiSelect,
           questions: inFlight.askQuestion.questions,
-        };
+        });
       }
       if (
         inFlight.stepIdx !== null &&
@@ -1901,40 +3230,120 @@ export class BrainScanner {
 
     const dbState = this.readAuthoritativeStepsState(convId, convDir, inFlight);
     if (dbState.waiting) {
-      return dbState.waiting;
+      return this.#decoratePendingInteraction(convId, dbState.waiting);
     }
     // When the live SQLite steps DB exists and reports NO active waiting/ask_question step,
     // trust SQLite as authoritative so a brief post-submit transcript flush lag NEVER fires
     // a stale ghost notification after the user already answered!
     if (dbState.hasDb) {
-      return null;
+      return this.#decoratePendingInteraction(convId, null, { allowClearOnNull: true });
     }
 
     if (parsedTranscript.unansweredQuestion) {
-      return parsedTranscript.unansweredQuestion;
+      return this.#decoratePendingInteraction(convId, parsedTranscript.unansweredQuestion, {
+        allowClearOnNull: false,
+        allowClearOnMismatch: false,
+      });
     }
-    return null;
+    // Transient SQLite unavailability/lock without a transcript hit is non-authoritative:
+    // preserve any recorded answered state instead of prematurely wiping it.
+    return this.#decoratePendingInteraction(convId, null, {
+      allowClearOnNull: false,
+      allowClearOnMismatch: false,
+    });
   }
 
-  listArtifacts(convDir) {
+  setBlockedResourcePaths(paths = []) {
+    this.blockedResourcePaths = Array.isArray(paths)
+      ? paths.filter((p) => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
+      : [];
+    this.artifactsCache.clear();
+  }
+
+  listArtifacts(convDir, precomputedDirStat = null, convId = null) {
     try {
+      const dirStat = precomputedDirStat || statBigIntSafe(convDir);
+      if (!dirStat) return [];
+      const blockedKey = Array.isArray(this.blockedResourcePaths)
+        ? this.blockedResourcePaths.join('\0')
+        : '';
+      const dirKey = `${dirStat.ino}:${dirStat.mtimeNs}:${blockedKey}`;
+      const cached = this.artifactsCache.get(convDir);
+      if (cached && cached.dirKey === dirKey) {
+        if (cached.mutableFiles.length === 0) return cached.artifacts;
+        let allSame = true;
+        const sigs = [];
+        for (const f of cached.mutableFiles) {
+          const st = statBigIntSafe(f.full);
+          if (!st) {
+            allSame = false;
+            break;
+          }
+          sigs.push(`${st.ino}:${st.mtimeNs}:${st.size}`);
+        }
+        if (allSame && sigs.join('|') === cached.mutableFilesKey) {
+          return cached.artifacts;
+        }
+      }
+
+      const resolvedConvId = convId || basename(convDir);
+      const stateDir = this.metaStore?.stateDir || null;
+      const secret = this.metaStore?.getHookSecret?.() || 'levity-resource-scope';
       const entries = readdirSync(convDir, { withFileTypes: true });
       const artifacts = [];
+      const allFiles = [];
+      const textFiles = [];
       for (const entry of entries) {
         if (!entry.isFile() || entry.name.startsWith('.')) continue;
         const ext = extname(entry.name).toLowerCase();
         if (!ARTIFACT_EXTS.has(ext)) continue;
         const full = join(convDir, entry.name);
-        const st = statSync(full);
+        const secretOpts = { stateDir, blockedPaths: this.blockedResourcePaths || [] };
+        if (isBlockedSecretPath(full, null, secretOpts)) continue;
+        let realFull = null;
+        try {
+          realFull = realpathSync(full);
+        } catch {
+          realFull = null;
+        }
+        if (realFull && isBlockedSecretPath(full, realFull, secretOpts)) continue;
+        const st = statBigIntSafe(full);
+        if (!st) continue;
+        let resourceId = null;
+        if (this.resourceIdProvider) {
+          resourceId = this.resourceIdProvider(resolvedConvId, full);
+        } else if (realFull) {
+          resourceId = computeResourceId(resolvedConvId, realFull, secret);
+        }
+        const isImage = ['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext);
+        const sig = `${st.ino}:${st.mtimeNs}:${st.size}`;
+        const fileMeta = { full, sig };
+        allFiles.push(fileMeta);
+        if (!isImage) textFiles.push(fileMeta);
         artifacts.push({
           name: entry.name,
+          relativePath: entry.name,
+          ...(resourceId ? { resourceId } : {}),
           ext,
-          kind: ['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext) ? 'image' : 'markdown',
-          sizeBytes: st.size,
-          updatedAt: new Date(st.mtimeMs).toISOString(),
+          kind: isImage ? 'image' : 'markdown',
+          sizeBytes: Number(st.size),
+          updatedAt: new Date(Number(st.mtimeNs) / 1e6).toISOString(),
         });
       }
-      return artifacts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      artifacts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      // For small dirs check all files; for screenshot-heavy dirs only re-stat mutable text artifacts
+      // when dir mtimeNs is unchanged (any created/renamed/deleted screenshot changes dirKey).
+      const mutableFiles = allFiles.length <= 4 ? allFiles : textFiles;
+      if (this.artifactsCache.size > 512) {
+        this.artifactsCache.clear();
+      }
+      this.artifactsCache.set(convDir, {
+        dirKey,
+        mutableFiles,
+        mutableFilesKey: mutableFiles.map((f) => f.sig).join('|'),
+        artifacts,
+      });
+      return artifacts;
     } catch {
       return [];
     }
@@ -1943,16 +3352,20 @@ export class BrainScanner {
   async resolveMetadata(convId) {
     const now = Date.now();
     const cached = this.metadataCache.get(convId);
-    if (cached && now - cached.fetchedAt < 600_000) {
-      return cached.meta;
+    if (cached) {
+      const ttl = cached.meta ? 600_000 : 300_000;
+      if (now - cached.fetchedAt < ttl) {
+        return cached.meta;
+      }
     }
     if (!this.agentController) return null;
     try {
       const meta = await this.agentController.getConversationMetadata(convId);
-      if (meta) {
-        this.metadataCache.set(convId, { fetchedAt: now, meta });
+      if (this.metadataCache.size > 1024 && !this.metadataCache.has(convId)) {
+        this.metadataCache.clear();
       }
-      return meta;
+      this.metadataCache.set(convId, { fetchedAt: now, meta: meta || null });
+      return meta || null;
     } catch {
       return cached?.meta || null;
     }
@@ -1995,7 +3408,7 @@ export class BrainScanner {
       return {
         state: 'running',
         activity: 'waiting',
-        detail: '等待你的确认…',
+        detail: pendingInteraction.answeredOnMobile ? '已提交回答，等待桌面端确认…' : '等待你的确认…',
       };
     }
 
@@ -2067,14 +3480,58 @@ export class BrainScanner {
       ) &&
       !hasNewerUserTurnAfterStop;
 
-    if (!hasAuthoritativeRecentStop && dbEntry && (dbEntry.status === 'CASCADE_RUN_STATUS_RUNNING' || dbEntry.notFullyIdle)) {
+    const endedWithNoReply = Boolean(
+      typeof parsedTranscript.lastNoReplyStepIndex === 'number' &&
+      parsedTranscript.lastNoReplyStepIndex >= 0 &&
+      parsedTranscript.lastNoReplyStepIndex > (typeof parsedTranscript.lastTriggerStepIndex === 'number' ? parsedTranscript.lastTriggerStepIndex : -1)
+    );
+    const hasTerminalAssistantReply = Boolean(
+      (lastItem?.role === 'assistant' &&
+        lastItem.isTurnFinal &&
+        !parsedTranscript.hasNonBookkeepingStepAfterLastAssistant) ||
+      (endedWithNoReply && parsedTranscript.lastStepIndex === parsedTranscript.lastNoReplyStepIndex)
+    );
+    // When SQLite already says CASCADE_RUN_STATUS_IDLE and only `not_fully_idle` remains true
+    // (for example, a standing IsDaemon dev server / cron OR a leaked Antigravity background-task
+    // handle whose completion notice already landed), do NOT regress a completed reply back to
+    // `思考中…` once the 15s Stop grace window expires.
+    const hasStaleNotFullyIdleOnly = Boolean(
+      dbEntry &&
+      dbEntry.status === 'CASCADE_RUN_STATUS_IDLE' &&
+      dbEntry.notFullyIdle &&
+      !pendingBg.hasPendingBackgroundTasks &&
+      hasTerminalAssistantReply
+    );
+
+    if (
+      !hasAuthoritativeRecentStop &&
+      dbEntry &&
+      (dbEntry.status === 'CASCADE_RUN_STATUS_RUNNING' || (dbEntry.notFullyIdle && !hasStaleNotFullyIdleOnly))
+    ) {
       return {
         state: 'running',
         activity: 'thinking',
         detail: '思考中…',
       };
     }
-    if (!hasAuthoritativeRecentStop && parsedTranscript.mtimeMs && now - parsedTranscript.mtimeMs < 25_000) {
+    const isFreshTurnStep = lastItemMs > 0 ? now - lastItemMs < 25_000 : true;
+    const sqliteAuthoritativelyIdleAfterStep = Boolean(
+      dbEntry &&
+      dbEntry.status === 'CASCADE_RUN_STATUS_IDLE' &&
+      !dbEntry.notFullyIdle &&
+      (
+        (lastItem?.role === 'assistant' && (!lastItemMs || !dbEntry.modifiedMs || dbEntry.modifiedMs >= lastItemMs - 1000)) ||
+        (lastItem?.role === 'user' && lastItemMs > 0 && dbEntry.modifiedMs > lastItemMs + 1000)
+      )
+    );
+    if (
+      !hasAuthoritativeRecentStop &&
+      !sqliteAuthoritativelyIdleAfterStep &&
+      !endedWithNoReply &&
+      isFreshTurnStep &&
+      parsedTranscript.mtimeMs &&
+      now - parsedTranscript.mtimeMs < 25_000
+    ) {
       if (lastItem && (lastItem.role === 'user' || (lastItem.role === 'assistant' && !lastItem.content))) {
         return {
           state: 'running',
@@ -2084,13 +3541,185 @@ export class BrainScanner {
       }
     }
     if (lastItem?.role === 'error') {
-      const isStreamInterrupted = /stream was interrupted|user_canceled|cancelled|canceled/i.test(lastItem.content || '');
+      const isStreamInterrupted = EXPLICIT_CANCEL_ERROR_RE.test(lastItem.content || '');
       if (isStreamInterrupted) {
         return { state: 'idle', activity: 'idle', detail: '' };
       }
       return { state: 'error', activity: 'error', detail: '执行出错' };
     }
     return { state: 'idle', activity: 'idle', detail: '' };
+  }
+
+  #materializePendingError(parsed, err) {
+    if (!err) return parsed;
+    const errText = err.text || '执行过程中出现错误';
+    const errMs = err.createdAt ? Date.parse(err.createdAt) : 0;
+    let lastAssistantReplyMs = parsed.lastAssistantReplyMs || 0;
+    if (Number.isFinite(errMs) && errMs > 0) {
+      lastAssistantReplyMs = Math.max(lastAssistantReplyMs, errMs);
+    } else if (parsed.mtimeMs > 0) {
+      lastAssistantReplyMs = Math.max(lastAssistantReplyMs, parsed.mtimeMs);
+    }
+    const MAX_TURN_GENERATION_MS = 20 * 60 * 1000;
+    if (
+      err.stepIdx >= (parsed.lastAssistantStepIndex ?? -1) &&
+      parsed.lastStepIndex === err.stepIdx &&
+      parsed.mtimeMs > lastAssistantReplyMs &&
+      parsed.mtimeMs - lastAssistantReplyMs <= MAX_TURN_GENERATION_MS
+    ) {
+      lastAssistantReplyMs = parsed.mtimeMs;
+    }
+    const advancesCursor = err.stepIdx >= (parsed.lastAssistantStepIndex ?? -1);
+    const errorItem = {
+      id: `step-${err.stepIdx}`,
+      stepIndex: err.stepIdx,
+      role: 'error',
+      origin: 'system',
+      content: errText,
+      thinking: null,
+      toolCalls: [],
+      attachments: [],
+      createdAt: err.createdAt || null,
+    };
+    return {
+      ...parsed,
+      items: [...parsed.items, errorItem],
+      activeFocus: null,
+      lastPreview: stripInlineAttachmentMarkdown(errText).slice(0, 140),
+      lastAssistantReplyMs,
+      lastAssistantStepIndex: advancesCursor ? err.stepIdx : parsed.lastAssistantStepIndex,
+      lastAssistantReplySig: advancesCursor
+        ? errorReplySignature(err.stepIdx, errText)
+        : parsed.lastAssistantReplySig,
+      lastAssistantLegacyImageReplySig: advancesCursor ? '' : parsed.lastAssistantLegacyImageReplySig,
+      hasNonBookkeepingStepAfterLastAssistant: false,
+      pendingError: null,
+    };
+  }
+
+  #resolveEffectiveTranscriptAndRunState(
+    convId,
+    parsed,
+    dbEntry = null,
+    pendingInteraction = null,
+    { convDir = null, includeStepsDb = true } = {}
+  ) {
+    let runStatus = this.computeRunState(convId, parsed, dbEntry, pendingInteraction);
+    let pendingErr = parsed?.pendingError || null;
+    if (includeStepsDb) {
+      const effectiveDir = convDir || this.convDirById.get(convId) || null;
+      if (effectiveDir) {
+        const dbState = this.readAuthoritativeStepsState(convId, effectiveDir, null);
+        const tailErr = dbState?.tailError;
+        const lastStepIndex = typeof parsed?.lastStepIndex === 'number' ? parsed.lastStepIndex : -1;
+        const existingPendingIdx = pendingErr?.stepIdx ?? -1;
+        if (tailErr && tailErr.stepIdx > Math.max(lastStepIndex, existingPendingIdx)) {
+          pendingErr = tailErr;
+        }
+      }
+    }
+    if (!pendingErr) {
+      return { parsed, runStatus, pendingInteraction };
+    }
+
+    const hook = this.liveHooks.get(convId);
+    const now = Date.now();
+    const errMs = pendingErr.createdAt ? Date.parse(pendingErr.createdAt) || 0 : 0;
+    const pendingBg = this.evaluatePendingBackgroundTasks(parsed, dbEntry, now);
+
+    const hasAuthoritativeStop = Boolean(
+      hook &&
+      hook.hookEventName === 'Stop' &&
+      !hook.continuationActive &&
+      (now - hook.updatedAt < 15_000 || (errMs > 0 && hook.stoppedAt >= errMs - 1000))
+    );
+    const hookPredatesTerminalError = Boolean(
+      pendingErr.fromSqliteTail &&
+      !pendingErr.isRetryAttempt &&
+      errMs > 0 &&
+      hook &&
+      hook.hookEventName === 'PreInvocation' &&
+      hook.updatedAt <= errMs
+    );
+    const hasActiveHook = Boolean(
+      hook &&
+      hook.activity !== 'idle' &&
+      now - hook.updatedAt < 90_000 &&
+      !hookPredatesTerminalError
+    );
+    const fatalSqliteErrorOnIdle = Boolean(
+      pendingErr.fromSqliteTail &&
+      !pendingErr.isRetryAttempt &&
+      dbEntry &&
+      dbEntry.status === 'CASCADE_RUN_STATUS_IDLE' &&
+      !pendingBg.hasPendingBackgroundTasks &&
+      (!errMs || !dbEntry.modifiedMs || errMs >= dbEntry.modifiedMs - 1000)
+    );
+    const sqliteRunning = Boolean(
+      dbEntry &&
+      !fatalSqliteErrorOnIdle &&
+      (dbEntry.status === 'CASCADE_RUN_STATUS_RUNNING' || dbEntry.notFullyIdle)
+    );
+    const sqliteAuthoritativelyIdle = Boolean(
+      dbEntry &&
+      dbEntry.status === 'CASCADE_RUN_STATUS_IDLE' &&
+      (!dbEntry.notFullyIdle || fatalSqliteErrorOnIdle) &&
+      (!errMs || !dbEntry.modifiedMs || dbEntry.modifiedMs >= errMs - 1000)
+    );
+    const retryRefMs = pendingErr.fromSqliteTail && pendingErr.isRetryAttempt
+      ? Math.max(parsed.mtimeMs || 0, errMs || 0)
+      : (parsed.mtimeMs || 0);
+    const isFreshRetryBackoff = Boolean(
+      (pendingErr.isRetryAttempt || !pendingErr.fromSqliteTail) &&
+      retryRefMs > 0 &&
+      now - retryRefMs < 25_000 &&
+      !hasAuthoritativeStop &&
+      !sqliteAuthoritativelyIdle
+    );
+
+    const hasUnansweredPendingInteraction = Boolean(
+      pendingInteraction && !pendingInteraction.answeredOnMobile
+    );
+    const shouldHoldPending =
+      !hasAuthoritativeStop &&
+      (hasActiveHook ||
+        hasUnansweredPendingInteraction ||
+        pendingBg.hasPendingBackgroundTasks ||
+        sqliteRunning ||
+        isFreshRetryBackoff);
+
+    if (shouldHoldPending) {
+      if (runStatus.state !== 'running') {
+        runStatus = {
+          state: 'running',
+          activity: 'thinking',
+          detail: '思考中…',
+        };
+      }
+      return { parsed, runStatus, pendingInteraction };
+    }
+
+    const resolvedParsed = this.#materializePendingError(parsed, pendingErr);
+    const resolvedRunStatus = pendingErr.isExplicitCancel
+      ? { state: 'idle', activity: 'idle', detail: '' }
+      : { state: 'error', activity: 'error', detail: '执行出错' };
+    let effectivePendingInteraction = pendingInteraction;
+    if (pendingInteraction?.answeredOnMobile) {
+      const answeredRec = this.answeredInteractions?.get(convId) || null;
+      const errorBelongsToAnsweredTurn =
+        !answeredRec ||
+        errMs === 0 ||
+        errMs >= (answeredRec.answeredAtMs || 0) - 500 ||
+        pendingErr.fromSqliteTail;
+      if (errorBelongsToAnsweredTurn) {
+        effectivePendingInteraction = null;
+      }
+    }
+    return {
+      parsed: resolvedParsed,
+      runStatus: resolvedRunStatus,
+      pendingInteraction: effectivePendingInteraction,
+    };
   }
 
   resolveTitle({ convId, parsed, dbEntry, savedMeta, meta }) {
@@ -2104,6 +3733,22 @@ export class BrainScanner {
       return dbEntry.title;
     }
     return savedMeta?.title || meta?.subagentSpec?.role || autoTitle;
+  }
+
+  #canonicalPathCached(p) {
+    if (!p) return '';
+    const now = Date.now();
+    const cached = this.realpathCache.get(p);
+    if (cached && now - cached.ts < 10_000) return cached.val;
+    let val = p;
+    try {
+      val = realpathSync(p);
+    } catch {
+      val = p;
+    }
+    if (this.realpathCache.size > 512) this.realpathCache.clear();
+    this.realpathCache.set(p, { val, ts: now });
+    return val;
   }
 
   resolveWorkspaceBinding({ dbEntry, meta, hook, savedMeta, desktopProjects }) {
@@ -2136,22 +3781,22 @@ export class BrainScanner {
     }
 
     if (workspacePath && !workspaceName) {
-      const canonical = (p) => {
-        if (!p) return '';
-        try {
-          return realpathSync(p);
-        } catch {
-          return p;
+      if (realProject && realProject.name) {
+        let matchesRealProject =
+          (realProject.folderPath && workspacePath === realProject.folderPath) ||
+          (Array.isArray(realProject.folderPaths) && realProject.folderPaths.includes(workspacePath));
+        if (!matchesRealProject) {
+          const canonicalWorkspace = this.#canonicalPathCached(workspacePath);
+          matchesRealProject = Boolean(
+            (realProject.folderPath && canonicalWorkspace === this.#canonicalPathCached(realProject.folderPath)) ||
+              (Array.isArray(realProject.folderPaths) &&
+                realProject.folderPaths.some((fp) => canonicalWorkspace === this.#canonicalPathCached(fp)))
+          );
         }
-      };
-      const canonicalWorkspace = canonical(workspacePath);
-      const matchesRealProject =
-        realProject &&
-        realProject.name &&
-        ((realProject.folderPath && (workspacePath === realProject.folderPath || canonicalWorkspace === canonical(realProject.folderPath))) ||
-          (Array.isArray(realProject.folderPaths) &&
-            realProject.folderPaths.some((fp) => workspacePath === fp || canonicalWorkspace === canonical(fp))));
-      workspaceName = matchesRealProject ? realProject.name : basename(workspacePath);
+        workspaceName = matchesRealProject ? realProject.name : basename(workspacePath);
+      } else {
+        workspaceName = basename(workspacePath);
+      }
     }
 
     return {
@@ -2167,27 +3812,58 @@ export class BrainScanner {
     const dynamicFamilies = catalog?.modelFamilies || null;
     const defaultModelId = catalog?.defaultModelId || null;
 
-    const hookInfo = lookupModelInfo(hook?.modelName, dynamicFamilies, defaultModelId);
-    const transcriptInfo = lookupModelInfo(parsed.detectedModelRaw, dynamicFamilies, defaultModelId);
+    const normalizeRawModelKey = (raw) => {
+      if (!raw || typeof raw !== 'string') return '';
+      return raw.trim().replace(/^["']|["']$/g, '').trim();
+    };
+    const isUnresolvedInternal = (raw) => INTERNAL_UNRESOLVED_MODEL_KEY_RE.test(normalizeRawModelKey(raw));
+    const resolveStrictInfo = (raw) => {
+      const normalized = normalizeRawModelKey(raw);
+      if (!normalized || isUnresolvedInternal(normalized)) return null;
+      const info = lookupModelInfo(normalized, dynamicFamilies, defaultModelId);
+      if (!info || isUnresolvedInternal(info.id)) return null;
+      return info;
+    };
+    const resolveLive = (raw) => {
+      const normalized = normalizeRawModelKey(raw);
+      if (!normalized) return null;
+      if (catalog?.modelKeys?.has(normalized)) {
+        const mapped = catalog.modelKeys.get(normalized);
+        return resolveStrictInfo(mapped);
+      }
+      if (isUnresolvedInternal(normalized)) {
+        return null;
+      }
+      return resolveStrictInfo(normalized);
+    };
 
-    // Authoritative transcript PLANNER_RESPONSE.model / <USER_SETTINGS_CHANGE> wins over repeated unchanged hook.modelName.
-    // Only let hook.modelName override transcript when hook explicitly reported a model change AFTER the transcript timestamp.
+    const hookRaw = normalizeRawModelKey(hook?.modelName);
+    const transcriptRaw = normalizeRawModelKey(parsed?.detectedModelRaw);
     const hookModelChangedMs = hook?.modelChangedAt || 0;
-    const transcriptModelMs = parsed.detectedModelMs || 0;
-    let detectedInfo = null;
-    if (hookInfo && transcriptInfo) {
+    const transcriptModelMs = parsed?.detectedModelMs || 0;
+
+    // Pick the single authoritative signal FIRST, then resolve strictly.
+    // An unresolved newer placeholder/alias must never fall back to an older model signal.
+    let authoritativeRaw = null;
+    if (hookRaw && transcriptRaw) {
       const hookSwitchedAfterTranscript =
-        hookInfo.id !== transcriptInfo.id &&
+        hookRaw !== transcriptRaw &&
         hookModelChangedMs > 0 &&
         transcriptModelMs > 0 &&
         hookModelChangedMs > transcriptModelMs + 2000;
-      detectedInfo = hookSwitchedAfterTranscript ? hookInfo : transcriptInfo;
+      authoritativeRaw = hookSwitchedAfterTranscript ? hookRaw : transcriptRaw;
     } else {
-      detectedInfo = transcriptInfo || hookInfo;
+      authoritativeRaw = transcriptRaw || hookRaw || null;
     }
-    // Always prioritize Desktop's real running model over stale local preferences;
-    // fall back to savedMeta.desiredModel ONLY when a newly created session has not yet emitted a model change.
-    const fallbackCreatedInfo = lookupModelInfo(savedMeta?.desiredModel, dynamicFamilies, defaultModelId);
+
+    const detectedInfo = authoritativeRaw ? resolveLive(authoritativeRaw) : null;
+    const hasDetectedModelSignal = Boolean(authoritativeRaw);
+
+    // Always prioritize Desktop's real running model (even if unresolved/retired) over stale local preferences;
+    // fall back to savedMeta.desiredModel ONLY when a newly created session has not yet observed any model.
+    const fallbackCreatedInfo = hasDetectedModelSignal
+      ? null
+      : resolveStrictInfo(savedMeta?.desiredModel);
     const effective = detectedInfo || fallbackCreatedInfo;
     return {
       detectedModelId: detectedInfo?.id || null,
@@ -2213,16 +3889,29 @@ export class BrainScanner {
       : null;
 
     // Only surface checklist while active OR while the current turn has visible checklist progress.
-    const taskSteps = rawSteps.map((s) => ({ title: s.title, status: s.status }));
-    const progressRevision = createHash('sha1')
-      .update(JSON.stringify({ f: activeFocus, s: taskSteps }))
-      .digest('hex')
-      .slice(0, 10);
+    const taskSteps = rawSteps.length > 0 ? rawSteps.map((s) => ({ title: s.title, status: s.status })) : [];
+    const progressRevision = computeProgressRevision(activeFocus, taskSteps);
 
     return { activeFocus, taskSteps, progressRevision };
   }
 
-  async scanAll({ includeMetadata = true, includeKnownProjects = true } = {}) {
+  async scanAll({ includeMetadata = true, includeKnownProjects = true, includeArtifacts = true, includeStepsDb = true } = {}) {
+    const coalescingKey = `${this._scanEpoch}:${includeMetadata ? 1 : 0}:${includeKnownProjects ? 1 : 0}:${includeArtifacts ? 1 : 0}:${includeStepsDb ? 1 : 0}`;
+    const inflight = this._inflightScans.get(coalescingKey);
+    if (inflight) return inflight;
+
+    const task = this.#runScanAll({ includeMetadata, includeKnownProjects, includeArtifacts, includeStepsDb });
+    this._inflightScans.set(coalescingKey, task);
+    try {
+      return await task;
+    } finally {
+      if (this._inflightScans.get(coalescingKey) === task) {
+        this._inflightScans.delete(coalescingKey);
+      }
+    }
+  }
+
+  async #runScanAll({ includeMetadata = true, includeKnownProjects = true, includeArtifacts = true, includeStepsDb = true } = {}) {
     const appDataDirs = this.discoverAppDataDirs();
     const rawConvs = [];
 
@@ -2247,20 +3936,17 @@ export class BrainScanner {
         const dbEntry = this.#applyConfirmedOverride(convId, rawDbEntry);
 
         const convDir = join(brainRoot, convId);
-        let dirStat;
-        try {
-          dirStat = statSync(convDir);
-        } catch {
-          continue;
-        }
+        const dirStat = statBigIntSafe(convDir);
+        if (!dirStat) continue;
+        this.convDirById.set(convId, convDir);
         const parsed = this.parseTranscript(convDir);
-        const artifacts = this.listArtifacts(convDir);
+        const artifacts = includeArtifacts ? this.listArtifacts(convDir, dirStat, convId) : [];
         rawConvs.push({
           id: convId,
           appData,
           surface,
           convDir,
-          dirMtimeMs: dirStat.mtimeMs,
+          dirMtimeMs: Number(dirStat.mtimeNs) / 1e6,
           dbEntry,
           parsed,
           artifacts,
@@ -2323,11 +4009,22 @@ export class BrainScanner {
 
       const pendingMsgs = this.metaStore ? this.metaStore.getPendingMessages(c.id) : [];
       const latestPending = pendingMsgs.length > 0 ? pendingMsgs[pendingMsgs.length - 1] : null;
-      const pendingInteraction = this.resolvePendingInteraction(c.id, c.parsed, c.convDir);
-      const runStatus = this.computeRunState(c.id, c.parsed, dbEntry, pendingInteraction);
+      const rawPendingInteraction = includeStepsDb
+        ? this.resolvePendingInteraction(c.id, c.parsed, c.convDir)
+        : this.#decoratePendingInteraction(c.id, c.parsed.unansweredQuestion || null, {
+            allowClearOnNull: false,
+            allowClearOnMismatch: false,
+          });
+      const { parsed: effectiveParsed, runStatus, pendingInteraction } = this.#resolveEffectiveTranscriptAndRunState(
+        c.id,
+        c.parsed,
+        dbEntry,
+        rawPendingInteraction,
+        { convDir: c.convDir, includeStepsDb }
+      );
       const nowScanMs = Date.now();
-      let updatedMs = c.parsed.mtimeMs || c.dirMtimeMs;
-      let effectivePreview = c.parsed.lastPreview || '暂无消息';
+      let updatedMs = effectiveParsed.mtimeMs || c.dirMtimeMs;
+      let effectivePreview = effectiveParsed.lastPreview || '暂无消息';
       if (latestPending && latestPending.sentAt > updatedMs) {
         updatedMs = latestPending.sentAt;
         if (latestPending.text) {
@@ -2337,11 +4034,11 @@ export class BrainScanner {
       if (runStatus.state === 'running' && hook && hook.activity !== 'idle' && nowScanMs - hook.updatedAt < 90_000) {
         updatedMs = Math.max(updatedMs, hook.turnUpdatedAt || hook.updatedAt);
       }
-      const updatedAt = c.parsed.lastTimestamp && updatedMs === c.parsed.mtimeMs
-        ? c.parsed.lastTimestamp
+      const updatedAt = effectiveParsed.lastTimestamp && updatedMs === effectiveParsed.mtimeMs
+        ? effectiveParsed.lastTimestamp
         : new Date(updatedMs).toISOString();
-      const modelAndMode = this.resolveModelAndMode(c.id, c.parsed);
-      const progress = this.resolveActiveProgress(c.id, c.parsed, runStatus);
+      const modelAndMode = this.resolveModelAndMode(c.id, effectiveParsed);
+      const progress = this.resolveActiveProgress(c.id, effectiveParsed, runStatus);
       const effectiveActivityDetail =
         runStatus.activity === 'waiting'
           ? runStatus.detail
@@ -2360,17 +4057,28 @@ export class BrainScanner {
           ? savedMeta.iosViewedStepIndex
           : null;
       const iosViewedReplySig = typeof savedMeta?.iosViewedReplySig === 'string' ? savedMeta.iosViewedReplySig : '';
-      const lastReplyMs = c.parsed.lastAssistantReplyMs || 0;
+      const lastReplyMs = effectiveParsed.lastAssistantReplyMs || 0;
       const lastAssistantStepIndex =
-        typeof c.parsed.lastAssistantStepIndex === 'number' ? c.parsed.lastAssistantStepIndex : -1;
-      const lastAssistantReplySig = c.parsed.lastAssistantReplySig || '';
+        typeof effectiveParsed.lastAssistantStepIndex === 'number' ? effectiveParsed.lastAssistantStepIndex : -1;
+      const lastAssistantReplySig = effectiveParsed.lastAssistantReplySig || '';
       // Older cursors can omit the digest or fingerprint the reply with image Markdown removed.
       const legacyReplySig = lastAssistantReplySig.slice(0, lastAssistantReplySig.lastIndexOf(':'));
-      const legacyImageReplySig = c.parsed.lastAssistantLegacyImageReplySig || '';
+      const legacyImageReplySig = effectiveParsed.lastAssistantLegacyImageReplySig || '';
       const legacyImageReplySigWithoutDigest = legacyImageReplySig.slice(0, legacyImageReplySig.lastIndexOf(':'));
+      const manualUnreadFlag = Boolean(savedMeta?.manualUnread);
+      const manualUnreadUpdatedAtMs =
+        typeof savedMeta?.manualUnreadUpdatedAtMs === 'number' && Number.isFinite(savedMeta.manualUnreadUpdatedAtMs)
+          ? savedMeta.manualUnreadUpdatedAtMs
+          : 0;
+      const clearedByNewerDesktopView =
+        manualUnreadFlag && manualUnreadUpdatedAtMs > 0 && desktopViewedMs > manualUnreadUpdatedAtMs + 1000;
+      if (clearedByNewerDesktopView) {
+        this.metaStore?.setConversationManualUnread?.(c.id, false);
+      }
+      const manualUnread = manualUnreadFlag && !clearedByNewerDesktopView;
       let hasUnread = false;
       if (!archived && runStatus.state !== 'running') {
-        if (pendingInteraction) {
+        if ((pendingInteraction && !pendingInteraction.answeredOnMobile) || manualUnread) {
           hasUnread = true;
         } else if (lastReplyMs > 0) {
           const readOnDesktop = desktopViewedMs > 0 && lastReplyMs <= desktopViewedMs + 1500;
@@ -2403,6 +4111,7 @@ export class BrainScanner {
         flagged,
         flagNote,
         hasUnread,
+        manualUnread,
         lastReplyMs,
         surface: c.surface,
         workspacePath: workspacePath || null,
@@ -2411,10 +4120,9 @@ export class BrainScanner {
         isSubagent,
         subagentRole: meta?.subagentSpec?.role || null,
         lastPreview: effectivePreview,
-        stepCount: c.parsed.stepCount,
-        messageCount: c.parsed.items.length,
+        stepCount: effectiveParsed.stepCount,
+        messageCount: effectiveParsed.items.length,
         artifactCount: c.artifacts.length,
-        artifacts: c.artifacts,
         runState: runStatus.state,
         activityDetail: effectiveActivityDetail,
         activeFocus: progress.activeFocus,
@@ -2433,14 +4141,46 @@ export class BrainScanner {
       });
     }
 
+    const descriptorByChildId = new Map();
+    for (const conv of byId.values()) {
+      const descriptors = this.readSubagentDescriptors(conv.convDir);
+      for (const [childId, desc] of descriptors.entries()) {
+        descriptorByChildId.set(childId, desc);
+      }
+    }
+
+    const resolveRootParent = (conv) => {
+      let curId = conv.parentConversationId;
+      const visited = new Set([conv.id]);
+      let lastValid = null;
+      for (let depth = 0; depth < 8 && curId; depth += 1) {
+        if (visited.has(curId)) break;
+        visited.add(curId);
+        const candidate = byId.get(curId);
+        if (!candidate) break;
+        lastValid = candidate;
+        if (!candidate.isSubagent || !candidate.parentConversationId) {
+          return candidate;
+        }
+        curId = candidate.parentConversationId;
+      }
+      return lastValid;
+    };
+
     const rootConversations = [];
     for (const conv of byId.values()) {
-      if (conv.isSubagent && conv.parentConversationId && byId.has(conv.parentConversationId)) {
-        const parent = byId.get(conv.parentConversationId);
-        parent.subagents.push({
+      if (conv.isSubagent && conv.parentConversationId) {
+        const rootParent = resolveRootParent(conv);
+        if (!rootParent) continue;
+        const descriptor = descriptorByChildId.get(conv.id) || null;
+        if (descriptor?.killed) continue;
+        const resolvedRole = conv.subagentRole || descriptor?.role || '';
+        const isAutoTitle = !conv.title || conv.title === `会话 ${conv.id.slice(0, 8)}`;
+        const resolvedTitle = isAutoTitle && resolvedRole ? resolvedRole : conv.title;
+        rootParent.subagents.push({
           id: conv.id,
-          title: conv.title,
-          role: conv.subagentRole || conv.title,
+          title: resolvedTitle,
+          role: resolvedRole || resolvedTitle,
           lastPreview: conv.lastPreview,
           runState: conv.runState,
           activityDetail: conv.activityDetail,
@@ -2458,8 +4198,26 @@ export class BrainScanner {
       if (conv.subagents.length > 0) {
         nextSubagentsByParent.set(conv.id, conv.subagents);
       }
+      const rolledUp = applyRunningSubagentsRollup({
+        runState: conv.runState,
+        activityDetail: conv.activityDetail,
+        activeFocus: conv.activeFocus,
+        pendingInteraction: conv.pendingInteraction,
+        taskSteps: this.latestTaskStepsByConv.get(conv.id) || [],
+        subagents: conv.subagents,
+      });
+      if (rolledUp.hasRunningSubagents) {
+        conv.runState = rolledUp.runState;
+        conv.activityDetail = rolledUp.activityDetail;
+        conv.activeFocus = rolledUp.activeFocus;
+        conv.progressRevision = rolledUp.progressRevision;
+        if (rolledUp.promotedFromIdle) {
+          conv.hasUnread = false;
+        }
+      }
     }
     this.subagentsByParent = nextSubagentsByParent;
+    this._lastScanCompletedAtMs = Date.now();
 
     const workspaceMap = new Map();
     const ensureWorkspace = (wsPath, wsName, isGlobal = false) => {
@@ -2524,22 +4282,43 @@ export class BrainScanner {
   }
 
   getConversationReadCursor(convId) {
+    const state = this.getConversationReadState(convId);
+    return {
+      stepIndex: state.stepIndex,
+      replySig: state.replySig,
+    };
+  }
+
+  getConversationReadState(convId) {
     if (!SAFE_CONV_RE.test(String(convId || ''))) {
-      return { stepIndex: -1, replySig: '' };
+      return { stepIndex: -1, replySig: '', isRunning: false };
     }
     for (const appData of this.discoverAppDataDirs()) {
       const convDir = join(appData, 'brain', convId);
       if (!existsSync(convDir)) continue;
-      const parsed = this.parseTranscript(convDir);
+      const rawParsed = this.parseTranscript(convDir);
+      const dbIndex = this.readDesktopSummariesIndex(appData);
+      const rawDbEntry = dbIndex.get(convId) || null;
+      const dbEntry = this.#applyConfirmedOverride(convId, rawDbEntry);
+      const rawPendingInteraction = this.resolvePendingInteraction(convId, rawParsed, convDir);
+      const { parsed, runStatus, pendingInteraction } = this.#resolveEffectiveTranscriptAndRunState(
+        convId,
+        rawParsed,
+        dbEntry,
+        rawPendingInteraction,
+        { convDir, includeStepsDb: true }
+      );
+      const isRunning = runStatus.state === 'running' || Boolean(this.hasRunningSubagentsForParent?.(convId));
       return {
         stepIndex: typeof parsed.lastAssistantStepIndex === 'number' ? parsed.lastAssistantStepIndex : -1,
         replySig: parsed.lastAssistantReplySig || '',
+        isRunning,
       };
     }
-    return { stepIndex: -1, replySig: '' };
+    return { stepIndex: -1, replySig: '', isRunning: false };
   }
 
-  async getConversationDetail(convId) {
+  async getConversationDetail(convId, { subagentsFresh = false, reconcilePending = true } = {}) {
     if (!SAFE_CONV_RE.test(convId)) return null;
     if (this.metaStore?.isConversationDeleted?.(convId)) return null;
     for (const appData of this.discoverAppDataDirs()) {
@@ -2549,15 +4328,21 @@ export class BrainScanner {
       const rawDbEntry = dbIndex.get(convId) || null;
       if (rawDbEntry?.killed) return null;
       const dbEntry = this.#applyConfirmedOverride(convId, rawDbEntry);
-      const parsed = this.parseTranscript(convDir);
-      const artifacts = this.listArtifacts(convDir);
+      const rawParsed = this.parseTranscript(convDir);
+      const artifacts = this.listArtifacts(convDir, null, convId);
       const meta = dbEntry ? (this.metadataCache.get(convId)?.meta || null) : await this.resolveMetadata(convId);
       const savedMeta = this.metaStore ? this.metaStore.getConversationMeta(convId) : null;
-      const pendingInteraction = this.resolvePendingInteraction(convId, parsed, convDir);
-      const runStatus = this.computeRunState(convId, parsed, dbEntry, pendingInteraction);
+      const rawPendingInteraction = this.resolvePendingInteraction(convId, rawParsed, convDir);
+      const { parsed, runStatus, pendingInteraction } = this.#resolveEffectiveTranscriptAndRunState(
+        convId,
+        rawParsed,
+        dbEntry,
+        rawPendingInteraction,
+        { convDir, includeStepsDb: true }
+      );
       const modelAndMode = this.resolveModelAndMode(convId, parsed);
       const progress = this.resolveActiveProgress(convId, parsed, runStatus);
-      const effectiveActivityDetail =
+      const baseActivityDetail =
         runStatus.activity === 'waiting'
           ? runStatus.detail
           : (progress.activeFocus || runStatus.detail);
@@ -2572,7 +4357,7 @@ export class BrainScanner {
         desktopProjects,
       });
 
-      const title = this.resolveTitle({
+      let title = this.resolveTitle({
         convId,
         parsed,
         dbEntry,
@@ -2580,23 +4365,111 @@ export class BrainScanner {
         meta,
       });
 
-      let subagents = this.subagentsByParent.get(convId) || [];
-      if (subagents.length === 0 && this.subagentsByParent.size === 0) {
-        const allScan = await this.scanAll({ includeMetadata: false });
-        for (const ws of allScan.workspaces) {
-          const match = ws.conversations.find((c) => c.id === convId);
-          if (match) {
-            subagents = match.subagents || [];
-            break;
+      let dbHasDirectChild = false;
+      for (const entry of dbIndex.values()) {
+        if (!entry?.killed && entry?.parentConversationId === convId) {
+          dbHasDirectChild = true;
+          break;
+        }
+      }
+      const hasSubagentDir = existsSync(join(convDir, '.system_generated', 'subagents'));
+      const shouldRefreshSubagents =
+        !subagentsFresh &&
+        (this.subagentsByParent.size === 0 ||
+          this.subagentsByParent.has(convId) ||
+          dbHasDirectChild ||
+          hasSubagentDir);
+      if (shouldRefreshSubagents) {
+        await this.scanAll({ includeMetadata: false, includeKnownProjects: false, includeArtifacts: false });
+      }
+      const subagents = this.subagentsByParent.get(convId) || [];
+
+      const rolledUp = applyRunningSubagentsRollup({
+        runState: runStatus.state,
+        activityDetail: baseActivityDetail,
+        activeFocus: progress.activeFocus,
+        pendingInteraction,
+        taskSteps: progress.taskSteps,
+        subagents,
+      });
+
+      const attMap = this.metaStore ? this.metaStore.getMessageAttachmentsMap(convId) : {};
+      const attByFileName = new Map();
+      for (const [msgKey, attList] of Object.entries(attMap)) {
+        if (!Array.isArray(attList) || attList.length === 0) continue;
+        for (const a of attList) {
+          if (a?.fileName && !attByFileName.has(a.fileName)) {
+            attByFileName.set(a.fileName, { msgId: msgKey, attachments: attList });
           }
         }
       }
+      const nowAliasMs = Date.now();
+      let convAliases = this.stepClientIdAliases.get(convId) || null;
+      if (convAliases) {
+        for (const [sIdx, entry] of convAliases.entries()) {
+          if (nowAliasMs - entry.boundAtMs > 10 * 60 * 1000) {
+            convAliases.delete(sIdx);
+          }
+        }
+        if (convAliases.size === 0) {
+          this.stepClientIdAliases.delete(convId);
+          convAliases = null;
+        }
+      }
 
-      const attMap = this.metaStore ? this.metaStore.getMessageAttachmentsMap(convId) : {};
-      const items = parsed.items.map((it) => {
+      const usedIds = new Set(parsed.items.map((x) => x.id));
+      const items = parsed.items.map((rawItem) => {
+        let it = rawItem;
+        if (convAliases) {
+          for (const [sIdx, entry] of convAliases.entries()) {
+            if (it.id === entry.clientMessageId) {
+              convAliases.delete(sIdx);
+            }
+          }
+          if (typeof it.stepIndex === 'number') {
+            const alias = convAliases.get(it.stepIndex);
+            if (alias && it.role === 'user' && !String(it.id || '').startsWith('ios-') && !usedIds.has(alias.clientMessageId)) {
+              usedIds.delete(it.id);
+              usedIds.add(alias.clientMessageId);
+              it = {
+                ...it,
+                id: alias.clientMessageId,
+                origin: 'ios',
+                attachments:
+                  Array.isArray(alias.attachments) && alias.attachments.length > 0
+                    ? alias.attachments
+                    : it.attachments,
+              };
+            }
+          }
+        }
         const savedAtts = attMap[it.id];
         if (Array.isArray(savedAtts) && savedAtts.length > 0) {
           return { ...it, attachments: savedAtts };
+        }
+        // If `USER_INPUT` extracted `.user_uploaded/<fileName>` directly from `<USER_REQUEST>` before
+        // `SYSTEM_MESSAGE` merged (or on `--as-user` turns), upgrade to the richer `attMap` metadata
+        // (preserving exact `uploadId` & `mimeType` so iOS attachment tile IDs never churn).
+        if (it.role === 'user' && Array.isArray(it.attachments) && it.attachments.length > 0) {
+          for (const a of it.attachments) {
+            const matchedMeta = a?.fileName ? attByFileName.get(a.fileName) : null;
+            if (matchedMeta) {
+              const canRebindId =
+                !String(it.id || '').startsWith('ios-') &&
+                matchedMeta.msgId.startsWith('ios-') &&
+                !matchedMeta.msgId.startsWith('ios-init-') &&
+                !usedIds.has(matchedMeta.msgId);
+              if (canRebindId) {
+                usedIds.delete(it.id);
+                usedIds.add(matchedMeta.msgId);
+              }
+              return {
+                ...it,
+                ...(canRebindId ? { id: matchedMeta.msgId, origin: 'ios' } : {}),
+                attachments: matchedMeta.attachments,
+              };
+            }
+          }
         }
         // For new-conversation initial user step (`step-0`), bind `ios-init-*` attachments if present
         if (it.stepIndex === 0 && it.role === 'user' && (!it.attachments || it.attachments.length === 0)) {
@@ -2608,15 +4481,83 @@ export class BrainScanner {
         return it;
       });
       const pending = this.metaStore ? this.metaStore.getPendingMessages(convId) : [];
+      const claimedIndices = new Set();
       for (const p of pending) {
-        const alreadyInTranscript = items.some(
-          (it) =>
-            it.id === p.clientMessageId ||
-            (it.role === 'user' &&
-              (it.content === p.text || it.content.startsWith(p.text)) &&
-              Date.parse(it.createdAt || 0) >= p.sentAt - 15_000)
-        );
-        if (!alreadyInTranscript) {
+        const exactIdx = items.findIndex((it) => it.id === p.clientMessageId);
+        if (exactIdx !== -1) {
+          claimedIndices.add(exactIdx);
+          if (reconcilePending && this.metaStore) this.metaStore.clearPendingMessage(convId, p.clientMessageId);
+          continue;
+        }
+        const pendingAtts =
+          (Array.isArray(p.attachments) && p.attachments.length > 0 ? p.attachments : null) ||
+          (Array.isArray(attMap[p.clientMessageId]) && attMap[p.clientMessageId].length > 0
+            ? attMap[p.clientMessageId]
+            : null);
+        const pendingFileNames = new Set((pendingAtts || []).map((a) => a?.fileName).filter(Boolean));
+
+        // Prefer matching an unclaimed `USER_INPUT` by uploaded fileName first (exact 1:1 even on duplicate text),
+        // otherwise fall back to latest unclaimed user turn with matching text & recent timestamp.
+        let matchIdx = -1;
+        if (pendingFileNames.size > 0) {
+          for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+            if (claimedIndices.has(idx)) continue;
+            const it = items[idx];
+            if (it.role !== 'user' || String(it.id || '').startsWith('ios-')) continue;
+            if (p.afterStep != null && it.stepIndex <= p.afterStep) continue;
+            if (Array.isArray(it.attachments) && it.attachments.some((a) => pendingFileNames.has(a?.fileName))) {
+              matchIdx = idx;
+              break;
+            }
+          }
+        }
+        if (matchIdx === -1 && p.afterStep != null) {
+          // Native --as-user has no second SYSTEM_MESSAGE carrying the client ID.
+          // Match new rows in arrival order, never an older identical message or a prefix.
+          matchIdx = items.findIndex((it, idx) => !claimedIndices.has(idx) && it.role === 'user' &&
+            !it.pending && !String(it.id || '').startsWith('ios-') && it.stepIndex > p.afterStep &&
+            normalizeUserDedupText(it.content) === normalizeUserDedupText(p.text) &&
+            !pendingFileNames.size && !it.attachments?.length);
+        } else if (matchIdx === -1) {
+          for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+            if (claimedIndices.has(idx)) continue;
+            const it = items[idx];
+            if (it.role !== 'user' || String(it.id || '').startsWith('ios-')) continue;
+            if (
+              (it.content === p.text || it.content.startsWith(p.text) || isSameUserTurnText(it.content, p.text)) &&
+              Date.parse(it.createdAt || 0) >= p.sentAt - 15_000
+            ) {
+              matchIdx = idx;
+              break;
+            }
+          }
+        }
+
+        if (matchIdx !== -1) {
+          claimedIndices.add(matchIdx);
+          const matched = items[matchIdx];
+          const mergedAtts = pendingAtts || matched.attachments || [];
+          // Keep row ID pinned to `p.clientMessageId` across the gap between `USER_INPUT` and `SYSTEM_MESSAGE`
+          // so iOS never tears down the user bubble/image and pops it back in 1s later!
+          items[matchIdx] = {
+            ...matched,
+            id: p.clientMessageId,
+            origin: 'ios',
+            attachments: mergedAtts,
+          };
+          if (reconcilePending && typeof matched.stepIndex === 'number' && matched.stepIndex >= 0 && matched.stepIndex < 999_000) {
+            if (!convAliases) {
+              convAliases = new Map();
+              this.stepClientIdAliases.set(convId, convAliases);
+            }
+            convAliases.set(matched.stepIndex, {
+              clientMessageId: p.clientMessageId,
+              attachments: mergedAtts,
+              boundAtMs: nowAliasMs,
+            });
+          }
+          if (reconcilePending && this.metaStore) this.metaStore.clearPendingMessage(convId, p.clientMessageId);
+        } else {
           items.push({
             id: p.clientMessageId,
             stepIndex: 999999,
@@ -2625,12 +4566,10 @@ export class BrainScanner {
             content: p.text,
             thinking: null,
             toolCalls: [],
-            attachments: p.attachments || attMap[p.clientMessageId] || [],
+            attachments: pendingAtts || [],
             createdAt: new Date(p.sentAt).toISOString(),
             pending: false,
           });
-        } else if (this.metaStore) {
-          this.metaStore.clearPendingMessage(convId, p.clientMessageId);
         }
       }
 
@@ -2646,6 +4585,11 @@ export class BrainScanner {
       const isSubagent = Boolean(
         parentConversationId || (dbEntry?.nestingDepth || 0) > 0 || isSubagentInMap
       );
+      if (isSubagent && parentConversationId && (!title || title === `会话 ${convId.slice(0, 8)}`)) {
+        const parentDir = this.convDirById.get(parentConversationId) || join(appData, 'brain', parentConversationId);
+        const desc = this.readSubagentDescriptors(parentDir).get(convId);
+        if (desc?.role) title = desc.role;
+      }
 
       const pendingBg = this.evaluatePendingBackgroundTasks(parsed, dbEntry);
       return {
@@ -2658,13 +4602,17 @@ export class BrainScanner {
         surface: basename(appData) === 'antigravity-cli' ? 'cli' : 'desktop',
         workspacePath: workspacePath || null,
         workspaceName,
-        runState: runStatus.state,
-        activityDetail: effectiveActivityDetail,
-        activeFocus: progress.activeFocus,
+        runState: rolledUp.runState,
+        activityDetail: rolledUp.activityDetail,
+        activeFocus: rolledUp.activeFocus,
         taskSteps: progress.taskSteps,
-        progressRevision: progress.progressRevision,
-        hasPendingBackgroundTasks: pendingBg.hasPendingBackgroundTasks,
+        progressRevision: rolledUp.progressRevision,
+        hasPendingBackgroundTasks: pendingBg.hasPendingBackgroundTasks || rolledUp.hasRunningSubagents,
         notFullyIdle: Boolean(dbEntry?.notFullyIdle),
+        lastTriggerStepIndex: typeof parsed.lastTriggerStepIndex === 'number' ? parsed.lastTriggerStepIndex : -1,
+        lastNoReplyStepIndex: typeof parsed.lastNoReplyStepIndex === 'number' ? parsed.lastNoReplyStepIndex : -1,
+        lastAssistantStepIndex: typeof parsed.lastAssistantStepIndex === 'number' ? parsed.lastAssistantStepIndex : -1,
+        lastAssistantReplySig: parsed.lastAssistantReplySig || '',
         detectedModelId: modelAndMode.detectedModelId,
         currentModelId: modelAndMode.currentModelId,
         currentModelDisplay: modelAndMode.currentModelDisplay,

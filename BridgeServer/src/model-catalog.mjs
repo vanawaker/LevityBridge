@@ -230,6 +230,7 @@ export function parseDynamicModelCatalog(cascadeModelConfigData) {
 
   const familyOrder = [];
   const familyMap = new Map();
+  const modelKeys = new Map();
   let defaultModelId = null;
 
   for (const cfg of configs) {
@@ -246,6 +247,12 @@ export function parseDynamicModelCatalog(cascadeModelConfigData) {
 
     const resolvedId = rawModelId || staticMatch?.id || slugifyFamily(label);
     if (!resolvedId) continue;
+    // Internal keys are valid only within this exact live catalog. Never infer
+    // them from a static label, or choose among conflicting mappings.
+    for (const key of [placeholderId, aliasId]) {
+      if (!rawModelId || !key) continue;
+      modelKeys.set(key, modelKeys.has(key) && modelKeys.get(key) !== rawModelId ? null : rawModelId);
+    }
 
     if (
       (defaultModelRef && placeholderId && placeholderId === defaultModelRef) ||
@@ -337,6 +344,7 @@ export function parseDynamicModelCatalog(cascadeModelConfigData) {
 
   return {
     modelFamilies,
+    modelKeys,
     defaultModelId,
     revision: computeModelCatalogRevision(modelFamilies, defaultModelId),
   };

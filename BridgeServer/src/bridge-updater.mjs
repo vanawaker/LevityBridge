@@ -9,14 +9,20 @@ const coreFiles = [
   'sidecar-entry.mjs', 'bridge-server.mjs', 'brain-scanner.mjs', 'agent-controller.mjs',
   'bridge-updater.mjs', 'apns-pusher.mjs', 'meta-store.mjs', 'inline-attachments.mjs',
   'conversation-service.mjs', 'transcript-search.mjs', 'quota-monitor.mjs', 'model-catalog.mjs',
-  'workspace-paths.mjs',
+  'workspace-paths.mjs', 'image-dimensions.mjs', 'resource-resolver.mjs',
 ];
 const importableModules = [
   'bridge-server.mjs', 'brain-scanner.mjs', 'agent-controller.mjs', 'bridge-updater.mjs',
   'apns-pusher.mjs', 'meta-store.mjs', 'inline-attachments.mjs',
   'conversation-service.mjs', 'transcript-search.mjs', 'quota-monitor.mjs', 'model-catalog.mjs',
-  'workspace-paths.mjs',
+  'workspace-paths.mjs', 'image-dimensions.mjs', 'resource-resolver.mjs',
 ];
+
+const TRUSTED_ORIGIN_RE = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)vanawaker\/LevityBridge(?:\.git)?\/?$/i;
+
+export function isTrustedOriginUrl(url) {
+  return TRUSTED_ORIGIN_RE.test(String(url || '').trim());
+}
 
 const semver = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/i;
 const numeric = /^\d+$/;
@@ -76,8 +82,9 @@ function runFile(file, args, options) {
 const blockMessages = {
   not_git_repo: 'This Bridge installation is not a Git checkout.',
   detached_head: 'Switch to a local branch before updating the Bridge.',
-  dirty_worktree: 'The Bridge has local changes. Save or commit them before updating.',
+  dirty_worktree: 'The Bridge has local or untracked changes. Save or commit them before updating.',
   no_remote: 'The Bridge checkout has no origin remote.',
+  untrusted_remote: 'The Bridge origin remote does not point to the official LevityBridge repository.',
   inspection_failed: 'The Bridge checkout could not be verified. Check it on the desktop.',
 };
 
@@ -95,6 +102,9 @@ export class BridgeUpdater {
     updateFeedUrl = defaultFeed,
     nowFn = Date.now,
     checkTtlMs = 6 * 60 * 60 * 1000,
+    allowCustomRemote = ['1', 'true', 'yes'].includes(
+      String(process.env.LEVITY_UPDATE_ALLOW_CUSTOM_REMOTE || '').trim().toLowerCase()
+    ),
   } = {}) {
     this.repoRoot = repoRoot;
     this.packageJsonPath = packageJsonPath;
@@ -104,6 +114,7 @@ export class BridgeUpdater {
     this.updateFeedUrl = updateFeedUrl;
     this.nowFn = nowFn;
     this.checkTtlMs = checkTtlMs;
+    this.allowCustomRemote = Boolean(allowCustomRemote);
     this.updating = false;
     this.lastResult = null;
     this.lastCheck = null;
@@ -142,24 +153,33 @@ export class BridgeUpdater {
       return standalone;
     }
 
-    const [branch, commit, remotes, ...diffs] = await Promise.allSettled([
+    const [branch, commit, remotes, porcelain, originUrlResult] = await Promise.allSettled([
       this.#git(['rev-parse', '--abbrev-ref', 'HEAD']),
       this.#git(['rev-parse', '--short', 'HEAD']),
       this.#git(['remote']),
-      this.#git(['diff', '--quiet', '--no-ext-diff']),
-      this.#git(['diff', '--cached', '--quiet', '--no-ext-diff']),
+      this.#git(['status', '--porcelain', '--untracked-files=normal']),
+      this.#git(['remote', 'get-url', 'origin']),
     ]);
     const remoteExists = remotes.value?.split(/\s+/).includes('origin') ?? false;
-    const clean = diffs.every(result => result.status === 'fulfilled');
-    const inspected = branch.value && commit.value && remotes.status === 'fulfilled'
-      && diffs.every(result => result.status === 'fulfilled' || (result.reason?.code ?? result.reason?.status) === 1);
+    const originUrl = originUrlResult.status === 'fulfilled' ? originUrlResult.value : null;
+    const remoteTrusted = !remoteExists ? false : (this.allowCustomRemote || isTrustedOriginUrl(originUrl));
+    const clean = porcelain.status === 'fulfilled' && porcelain.value === '';
+    const inspected = Boolean(
+      branch.status === 'fulfilled' &&
+      branch.value &&
+      commit.status === 'fulfilled' &&
+      commit.value &&
+      remotes.status === 'fulfilled' &&
+      porcelain.status === 'fulfilled'
+    );
     const blockReason = !inspected ? 'inspection_failed'
       : branch.value === 'HEAD' ? 'detached_head'
         : !clean ? 'dirty_worktree'
-          : !remoteExists ? 'no_remote' : null;
+          : !remoteExists ? 'no_remote'
+            : !remoteTrusted ? 'untrusted_remote' : null;
     return {
       installKind: 'git', branch: branch.value ?? null, commit: commit.value ?? null,
-      remoteExists, clean, canSelfUpdate: blockReason === null, blockReason,
+      remoteExists, remoteTrusted, originUrl, clean, canSelfUpdate: blockReason === null, blockReason,
     };
   }
 
@@ -233,7 +253,12 @@ export class BridgeUpdater {
   }
 
   async #commitsBehind(environment) {
-    if (environment.installKind !== 'git' || !environment.remoteExists || environment.branch === 'HEAD') {
+    if (
+      environment.installKind !== 'git' ||
+      !environment.remoteExists ||
+      environment.remoteTrusted === false ||
+      environment.branch === 'HEAD'
+    ) {
       return { ok: false, checked: false, count: 0 };
     }
     try {
@@ -298,16 +323,46 @@ export class BridgeUpdater {
     }
 
     const upstream = await this.#upstream(environment.branch);
-    let target;
+    let upstreamCommit;
     try {
-      target = await this.#git(['rev-parse', '--verify', `${upstream}^{commit}`]);
+      upstreamCommit = await this.#git(['rev-parse', '--verify', `${upstream}^{commit}`]);
     } catch {
       return failure('no_upstream', 'No matching origin branch was found for this checkout.', { previousVersion });
+    }
+    // When a GitHub release ahead of currentVersion resolves to a fetched tag on upstream,
+    // prefer fast-forwarding to that exact release tag commit instead of unreleased branch tip commits.
+    let target = upstreamCommit;
+    let latestVer = this.lastCheck?.latestVersion ?? null;
+    if (!latestVer && process.env.LEVITY_UPDATE_CHECK !== 'off') {
+      const freshRelease = await this.#latestRelease(previousVersion);
+      if (freshRelease.ok && freshRelease.latestVersion) {
+        latestVer = freshRelease.latestVersion;
+      }
+    }
+    if (latestVer && compareSemver(latestVer, previousVersion) > 0) {
+      for (const tagRef of [`refs/tags/v${latestVer}^{commit}`, `refs/tags/${latestVer}^{commit}`]) {
+        try {
+          const tagCommit = await this.#git(['rev-parse', '--verify', tagRef]);
+          if (tagCommit) {
+            // Confirm tagCommit is reachable on upstream and strictly ahead of previousHead
+            await this.#git(['merge-base', '--is-ancestor', tagCommit, upstreamCommit]);
+            const [tagAhead, tagBehind] = (
+              await this.#git(['rev-list', '--left-right', '--count', `${previousHead}...${tagCommit}`])
+            ).split(/\s+/).map(Number);
+            if (tagAhead === 0 && tagBehind > 0) {
+              target = tagCommit;
+              break;
+            }
+          }
+        } catch {
+          // Tag not present locally or not on upstream; fall back to upstreamCommit
+        }
+      }
     }
     const [ahead, behind] = (await this.#git(['rev-list', '--left-right', '--count', `${previousHead}...${target}`]))
       .split(/\s+/).map(Number);
     if (behind === 0) {
-      if (compareSemver(this.lastCheck?.latestVersion, previousVersion) > 0) {
+      if (compareSemver(latestVer, previousVersion) > 0) {
         if (this.lastCheck) this.lastCheck = { ...this.lastCheck, commitsBehind: 0, branchChecked: true };
         return failure('branch_not_ahead', 'The latest release is not yet on the tracked Git branch. Update manually on your desktop.', {
           previousVersion,
@@ -373,7 +428,9 @@ export class BridgeUpdater {
           }
         }
       }
-    } catch {
+    } catch (verifyErr) {
+      const verifyDetail = String(verifyErr?.stderr || verifyErr?.message || verifyErr || 'verification_error').trim().slice(0, 300);
+      console.error('[LevityBridge] Post-merge verification failed during self-update:', verifyDetail);
       try {
         const afterMerge = await this.inspectEnvironment();
         if (!afterMerge.clean || afterMerge.branch !== environment.branch
@@ -382,30 +439,58 @@ export class BridgeUpdater {
         }
         // --keep restores the previous tree and refuses to discard concurrent local edits.
         await this.#git(['reset', '--keep', previousHead]);
-      } catch {
-        return failure('rollback_failed', 'Pulled code failed verification. Check the desktop checkout to finish restoring it.', { previousVersion }, 500);
+      } catch (rollbackErr) {
+        const rollbackDetail = String(rollbackErr?.message || rollbackErr || 'rollback_error').trim().slice(0, 300);
+        console.error('[LevityBridge] Automatic checkout rollback failed after verification failure:', rollbackDetail);
+        return failure(
+          'rollback_failed',
+          'Pulled code failed verification. Check the desktop checkout to finish restoring it.',
+          { previousVersion, verifyError: verifyDetail, rollbackError: rollbackDetail },
+          500
+        );
       }
       return failure('rolled_back', 'Pulled code failed syntax verification and was rolled back cleanly.', {
-        previousVersion, newVersion: previousVersion,
+        previousVersion, newVersion: previousVersion, verifyError: verifyDetail,
       }, 500);
     }
 
     const installer = 'scripts/install-plugin.mjs';
-    let warning;
     if (existsSync(join(this.repoRoot, installer))) {
       try {
         const changed = await this.#git(['diff', '--name-only', `${previousHead}..${target}`, '--',
           'plugin.json', 'hooks.json', 'sidecars/', installer]);
         if (changed) await this.#run(process.execPath, [installer], 10_000);
-      } catch {
-        warning = 'The Bridge was updated, but the desktop plugin installer could not finish.';
-        console.warn(`[LevityBridge] ${warning}`);
+      } catch (installErr) {
+        const installDetail = String(installErr?.stderr || installErr?.message || installErr || 'installer_error').trim().slice(0, 300);
+        console.error('[LevityBridge] Plugin installer failed during self-update:', installDetail);
+        try {
+          const afterInstallFail = await this.inspectEnvironment();
+          if (!afterInstallFail.clean || afterInstallFail.branch !== environment.branch
+            || await this.#git(['rev-parse', 'HEAD']) !== target) {
+            throw new Error('Checkout changed during installer run');
+          }
+          await this.#git(['reset', '--keep', previousHead]);
+        } catch (rollbackErr) {
+          const rollbackDetail = String(rollbackErr?.message || rollbackErr || 'rollback_error').trim().slice(0, 300);
+          console.error('[LevityBridge] Automatic checkout rollback failed after installer failure:', rollbackDetail);
+          return failure(
+            'rollback_failed',
+            'The desktop plugin installer failed and automatic rollback could not complete. Check the desktop checkout.',
+            { previousVersion, installerError: installDetail, rollbackError: rollbackDetail },
+            500
+          );
+        }
+        return failure(
+          'installer_failed',
+          'The desktop plugin installer failed; the Bridge checkout was rolled back cleanly.',
+          { previousVersion, newVersion: previousVersion, installerError: installDetail },
+          500
+        );
       }
     }
     return {
       ok: true, httpStatus: 200, status: 'updated_restarting', previousVersion, newVersion: this.currentVersion,
       previousCommit, newCommit, restarting: true,
-      ...(warning ? { warning } : {}),
     };
   }
 

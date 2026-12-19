@@ -15,6 +15,18 @@ function clampFraction(raw) {
   return Math.max(0, Math.min(1, n));
 }
 
+// Only real selectable CLI IDs are usable for delivery. The display catalog can
+// contain static fallbacks and synthetic slugs for label-only entries.
+function selectableIds(config) {
+  const rows = config?.clientModelConfigs;
+  if (!Array.isArray(rows) || !rows.length) return null;
+  return [...new Set(rows.flatMap(row => {
+    const id = typeof row?.modelId === 'string' ? row.modelId.trim().replace(/^["']|["']$/g, '').trim() : '';
+    return !row?.disabled && row?.label && /^[a-z0-9][a-z0-9._:/-]*$/i.test(id) &&
+      !/^(?:models\/)?(?:MODEL_PLACEHOLDER_|MODEL_ALIAS_|(?:default|inherit|flash|flash_lite|pro)$)/i.test(id) ? [id] : [];
+  }))];
+}
+
 function detectWindowType(remainingPercent, resetTime, weeklyPercent = null) {
   if (typeof weeklyPercent === 'number' && weeklyPercent <= 0) {
     return 'weekly_locked';
@@ -36,6 +48,7 @@ export class QuotaMonitor {
     this.minRefreshMs = minRefreshMs;
     this.cachedSnapshot = null;
     this.cachedModelCatalog = null;
+    this.messageModelIds = null;
     this.lastCatalogEndpointKey = '';
     this.lastFetchedAt = 0;
     this._inFlightSnapshot = null;
@@ -79,6 +92,23 @@ export class QuotaMonitor {
       defaultModelId,
       revision: computeModelCatalogRevision(MODEL_FAMILIES, defaultModelId),
     };
+  }
+
+  // Re-read this particular desktop's status on send. Never trust a cached
+  // subscription catalog after a relaunch into personal-key mode (or vice versa).
+  async readMessageModelIds() {
+    for (const endpoint of this.resolveEndpoints()) {
+      try {
+        const status = await this.#callRpc(endpoint.baseUrl, endpoint.csrf, 'GetUserStatus', AbortSignal.timeout(1800));
+        if (!status) continue;
+        const config = status.userStatus?.cascadeModelConfigData;
+        this.messageModelIds = selectableIds(config);
+        const catalog = parseDynamicModelCatalog(config);
+        if (catalog) this.cachedModelCatalog = catalog;
+        return this.messageModelIds;
+      } catch { /* Try the next live desktop endpoint on rotation. */ }
+    }
+    return null;
   }
 
   async #callRpc(baseUrl, csrf, methodName, signal) {
@@ -138,6 +168,7 @@ export class QuotaMonitor {
           }
 
           const dynamicCatalog = parseDynamicModelCatalog(statusData?.userStatus?.cascadeModelConfigData);
+          if (statusData) this.messageModelIds = selectableIds(statusData.userStatus?.cascadeModelConfigData);
           if (dynamicCatalog) {
             this.cachedModelCatalog = dynamicCatalog;
             this.lastCatalogEndpointKey = endpointKey;
@@ -172,7 +203,52 @@ export class QuotaMonitor {
     }
   }
 
-  static parseQuotaSummaryGroups(summaryPayload) {
+  /**
+   * Derives a clean third-party pool title from the active model catalog so the
+   * UI shows "Claude" when only Claude models are currently available, while
+   * automatically expanding to "Claude · GPT" (or other providers) whenever
+   * additional third-party families appear in the live catalog.
+   */
+  static resolveThirdPartyPoolLabel(families, fallbackDisplayName = '') {
+    const list = Array.isArray(families) ? families : [];
+    let hasClaude = false;
+    let hasGpt = false;
+    const otherShortNames = [];
+
+    for (const fam of list) {
+      if (!fam || fam.provider === 'google') continue;
+      const id = String(fam.id || '').toLowerCase();
+      const name = String(fam.familyName || fam.shortFamily || '').toLowerCase();
+      if (fam.provider === 'anthropic' || id.includes('claude') || name.includes('claude')) {
+        hasClaude = true;
+      } else if (id.includes('gpt') || name.includes('gpt') || fam.provider === 'openai') {
+        hasGpt = true;
+      } else {
+        const clean = String(fam.shortFamily || fam.familyName || '').trim();
+        if (clean && !otherShortNames.includes(clean)) {
+          otherShortNames.push(clean);
+        }
+      }
+    }
+
+    const parts = [];
+    if (hasClaude) parts.push('Claude');
+    if (hasGpt) parts.push('GPT');
+    for (const extra of otherShortNames) {
+      if (!parts.includes(extra)) parts.push(extra);
+    }
+    if (parts.length > 0) {
+      return parts.join(' · ');
+    }
+
+    const disp = String(fallbackDisplayName || '').toLowerCase();
+    if (disp.includes('claude') && disp.includes('gpt')) return 'Claude · GPT';
+    if (disp.includes('claude')) return 'Claude';
+    if (disp.includes('gpt')) return 'GPT';
+    return 'Claude · GPT';
+  }
+
+  static parseQuotaSummaryGroups(summaryPayload, thirdPartyLabel = null) {
     const groups = summaryPayload?.response?.groups || summaryPayload?.groups;
     if (!Array.isArray(groups) || groups.length === 0) return null;
 
@@ -194,7 +270,7 @@ export class QuotaMonitor {
         bucketIdsJoined.includes('3p-')
       ) {
         poolId = 'claude_gpt';
-        label = 'Claude · GPT';
+        label = thirdPartyLabel || QuotaMonitor.resolveThirdPartyPoolLabel(null, grp?.displayName);
       } else {
         continue;
       }
@@ -241,7 +317,8 @@ export class QuotaMonitor {
     const activeFamilies =
       parseDynamicModelCatalog(userStatus?.cascadeModelConfigData)?.modelFamilies ||
       (Array.isArray(families) && families.length > 0 ? families : MODEL_FAMILIES);
-    const summaryPools = QuotaMonitor.parseQuotaSummaryGroups(summaryPayload);
+    const thirdPartyLabel = QuotaMonitor.resolveThirdPartyPoolLabel(activeFamilies);
+    const summaryPools = QuotaMonitor.parseQuotaSummaryGroups(summaryPayload, thirdPartyLabel);
     const statusParsed = QuotaMonitor.parseUserStatus(userStatus, activeFamilies);
 
     if (!summaryPools && !statusParsed) return null;
@@ -299,6 +376,7 @@ export class QuotaMonitor {
     const activeFamilies =
       parseDynamicModelCatalog(userStatus?.cascadeModelConfigData)?.modelFamilies ||
       (Array.isArray(families) && families.length > 0 ? families : MODEL_FAMILIES);
+    const thirdPartyLabel = QuotaMonitor.resolveThirdPartyPoolLabel(activeFamilies);
 
     const rawByModelIdLower = new Map();
     const rawByLabelLower = new Map();
@@ -357,7 +435,7 @@ export class QuotaMonitor {
         } else if ((fam.provider === 'anthropic' || fam.provider === 'oss') && !claudeGptRepresentative) {
           claudeGptRepresentative = {
             id: 'claude_gpt',
-            label: 'Claude · GPT',
+            label: thirdPartyLabel,
             remainingFraction: hit.remainingFraction,
             remainingPercent: hit.remainingPercent,
             resetTime: hit.resetTime,

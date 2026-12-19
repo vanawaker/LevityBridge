@@ -52,20 +52,21 @@ export function tokenizeSearchQuery(rawQuery) {
 export function normalizeSearchableText(rawText, role = 'assistant') {
   let text = String(rawText || '');
   if (!text) return '';
-  if (role === 'assistant') {
+  if (role === 'assistant' && text.includes('<SYSTEM_MESSAGE>')) {
     text = sanitizeAssistantLeakedTail(text).displayContent;
   }
   if (!text) return '';
-  text = stripInlineAttachmentMarkdown(text);
+  if (text.includes('://')) {
+    text = stripInlineAttachmentMarkdown(text);
+  }
   // Strip noisy Markdown syntax markers while preserving code identifiers, paths, and symbols.
-  text = text
-    .replace(/```[a-zA-Z0-9_-]*\s*/g, ' ')
-    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
-    .replace(/^\s*>\s?/gm, '')
-    .replace(/^\s*[-*+]\s+/gm, '· ')
-    .replace(/\*\*(.+?)\*\*/gs, '$1')
-    .replace(/__(.+?)__/gs, '$1')
-    .replace(/`([^`\n]+)`/g, '$1');
+  if (text.includes('```')) text = text.replace(/```[a-zA-Z0-9_-]*\s*/g, ' ');
+  if (text.includes('#')) text = text.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+  if (text.includes('>')) text = text.replace(/^\s*>\s?/gm, '');
+  if (text.includes('-') || text.includes('*') || text.includes('+')) text = text.replace(/^\s*[-*+]\s+/gm, '· ');
+  if (text.includes('**')) text = text.replace(/\*\*(.+?)\*\*/gs, '$1');
+  if (text.includes('__')) text = text.replace(/__(.+?)__/gs, '$1');
+  if (text.includes('`')) text = text.replace(/`([^`\n]+)`/g, '$1');
   // Collapse whitespace while preserving readable CJK & code tokens.
   return text.replace(/\s+/g, ' ').trim();
 }
@@ -182,45 +183,91 @@ export class TranscriptSearchIndex {
     return null;
   }
 
-  #getConversationDocs(convId) {
-    const convDir = this.#findConvDir(convId);
+  #buildDocFromItem(item) {
+    if (!item || (item.role !== 'user' && item.role !== 'assistant')) return null;
+    const plainText = normalizeSearchableText(item.content, item.role);
+    if (!plainText) return null;
+    return {
+      itemId: String(item.id || `step-${item.stepIndex ?? 0}`),
+      stepIndex: typeof item.stepIndex === 'number' ? item.stepIndex : 0,
+      role: item.role,
+      isTurnFinal: item.role === 'user' ? true : Boolean(item.isTurnFinal),
+      createdAt: item.createdAt || '',
+      timestampMs: item.createdAt ? (Date.parse(item.createdAt) || 0) : 0,
+      plainText,
+      lowerText: plainText.toLowerCase(),
+    };
+  }
+
+  #getConversationDocs(convId, knownConvDir = null) {
+    const convDir = knownConvDir || this.#findConvDir(convId);
     if (!convDir) return [];
     const parsed = this.brainScanner.parseTranscript(convDir);
     if (!parsed || !Array.isArray(parsed.items)) return [];
 
-    const cacheKey = `${convDir}|${parsed.mtimeMs || 0}|${parsed.stepCount || 0}|${parsed.items.length}`;
+    const items = parsed.items;
+    const cacheKey = `${convDir}|${parsed.mtimeMs || 0}|${parsed.stepCount || 0}|${items.length}`;
     const cached = this.docCache.get(convId);
     if (cached && cached.key === cacheKey) {
       return cached.docs;
     }
 
-    const docs = [];
-    for (const item of parsed.items) {
-      if (!item || (item.role !== 'user' && item.role !== 'assistant')) continue;
-      const plainText = normalizeSearchableText(item.content, item.role);
-      if (!plainText) continue;
-      docs.push({
-        itemId: String(item.id || `step-${item.stepIndex ?? 0}`),
-        stepIndex: typeof item.stepIndex === 'number' ? item.stepIndex : 0,
-        role: item.role,
-        isTurnFinal: item.role === 'user' ? true : Boolean(item.isTurnFinal),
-        createdAt: item.createdAt || '',
-        timestampMs: item.createdAt ? (Date.parse(item.createdAt) || 0) : 0,
-        plainText,
-        lowerText: plainText.toLowerCase(),
-      });
+    // Incremental doc update: when only the tail of `items` grew or updated in place,
+    // keep all normalized docs for `items[0 .. prevLen - 2]` and only re-normalize the tail!
+    let docs;
+    let startIdx = 0;
+    if (
+      cached &&
+      cached.convDir === convDir &&
+      cached.sourceLen >= 1 &&
+      items.length >= cached.sourceLen &&
+      items[0]?.id === cached.firstId &&
+      (cached.sourceLen < 2 ||
+        (items[cached.sourceLen - 2]?.id === cached.penultimateId &&
+          items[cached.sourceLen - 2]?.content === cached.penultimateContent))
+    ) {
+      docs = cached.docs.slice(0, cached.prefixDocCount);
+      startIdx = cached.sourceLen - 1;
+    } else {
+      docs = [];
     }
 
-    this.docCache.set(convId, { key: cacheKey, docs });
+    let prefixDocCount = docs.length;
+    const lastIdx = items.length - 1;
+    for (let i = startIdx; i < items.length; i += 1) {
+      if (i === lastIdx) {
+        prefixDocCount = docs.length;
+      }
+      const doc = this.#buildDocFromItem(items[i]);
+      if (doc) docs.push(doc);
+    }
+
+    this.docCache.set(convId, {
+      key: cacheKey,
+      convDir,
+      sourceLen: items.length,
+      firstId: items[0]?.id ?? null,
+      penultimateId: items.length >= 2 ? (items[items.length - 2]?.id ?? null) : null,
+      penultimateContent: items.length >= 2 ? (items[items.length - 2]?.content ?? '') : '',
+      prefixDocCount,
+      docs,
+    });
     return docs;
   }
 
   #matchDocs(docs, terms, { limit = 50, prioritizeFinal = false } = {}) {
     const hits = [];
-    for (let i = docs.length - 1; i >= 0; i -= 1) {
-      const doc = docs[i];
-      if (!matchesAllTerms(doc.lowerText, terms)) continue;
-      hits.push(doc);
+    if (terms.length === 1) {
+      const term0 = terms[0];
+      for (let i = docs.length - 1; i >= 0; i -= 1) {
+        const doc = docs[i];
+        if (doc.lowerText.includes(term0)) hits.push(doc);
+      }
+    } else {
+      for (let i = docs.length - 1; i >= 0; i -= 1) {
+        const doc = docs[i];
+        if (matchesAllTerms(doc.lowerText, terms)) hits.push(doc);
+      }
     }
     const totalMatches = hits.length;
     if (totalMatches === 0) return { totalMatches: 0, hits: [], latestMatchMs: 0 };
@@ -296,7 +343,12 @@ export class TranscriptSearchIndex {
 
     const clampedConvLimit = Math.max(1, Math.min(MAX_GLOBAL_CONVERSATIONS, Math.floor(Number(limit) || 40)));
     const clampedHitsPerConv = Math.max(1, Math.min(10, Math.floor(Number(hitsPerConversation) || 3)));
-    const scan = await this.brainScanner.scanAll({ includeMetadata: false });
+    const scan = await this.brainScanner.scanAll({
+      includeMetadata: false,
+      includeKnownProjects: false,
+      includeArtifacts: false,
+      includeStepsDb: false,
+    });
 
     const candidates = [];
     const seenIds = new Set();
@@ -328,7 +380,8 @@ export class TranscriptSearchIndex {
       const titleMatches = matchesAllTerms(metaCombined, terms);
       const titleMatchRanges = findUTF16MatchRanges(title, terms);
 
-      const docs = this.#getConversationDocs(conv.id);
+      const knownDir = this.brainScanner.convDirById?.get(conv.id) || null;
+      const docs = this.#getConversationDocs(conv.id, knownDir);
       const matched = this.#matchDocs(docs, terms, {
         limit: clampedHitsPerConv,
         prioritizeFinal: true,

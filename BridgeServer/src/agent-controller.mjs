@@ -32,6 +32,7 @@ export class AgentController {
     projectsConfigDir,
     brainDirsProvider = null,
     execFn = null,
+    sidecarRuntime = null,
   } = {}) {
     this.agentApiPath = agentApiPath || join(homedir(), '.gemini', 'antigravity', 'bin', 'agentapi');
     this.projectsRoot = projectsRoot;
@@ -39,6 +40,31 @@ export class AgentController {
     this.desktopProjects = new DesktopProjects(projectsConfigDir);
     this.brainDirsProvider = brainDirsProvider;
     this.execFn = execFn || ((bin, args, opts) => execFileAsync(bin, args, opts));
+    this.sidecarRuntime = sidecarRuntime;
+    this.supportsMessageModel = false;
+  }
+
+  // Probe only the installed CLI's help. Never discover support by sending a real turn.
+  async detectMessageModelSupport() {
+    if (!this.isSidecarRuntime() || !this.isAvailable()) return false;
+    try {
+      const { stdout, stderr } = await this.execFn(this.agentApiPath, ['send-message', '--help'], {
+        timeout: 3000, maxBuffer: 128 * 1024,
+      });
+      this.supportsMessageModel = /--as-user\b[^\n]*--model(?:=|\s)/.test(`${stdout}\n${stderr}`);
+    } catch {
+      this.supportsMessageModel = false;
+    }
+    return this.supportsMessageModel;
+  }
+
+  isSidecarRuntime() {
+    if (typeof this.sidecarRuntime === 'boolean') return this.sidecarRuntime;
+    return Boolean(
+      process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
+      process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+      process.env.ANTIGRAVITY_SOURCE_METADATA
+    );
   }
 
   isAvailable() {
@@ -197,6 +223,32 @@ export class AgentController {
     return `[AntigravityZ_USER_PROMPT${attrStr}]${dirBlock}\n(Mobile client wakeup — if an identical USER_INPUT step immediately follows via PreInvocation hook, treat them as a single user turn and execute once.)\n<USER_PROMPT>\n${String(text || '').trim()}\n</USER_PROMPT>`;
   }
 
+  #assertAgentApiStdoutOk(stdout) {
+    const outText = String(stdout || '').trim();
+    if (!outText.startsWith('{')) return;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(outText);
+    } catch {
+      return;
+    }
+    if (parsed?.error || parsed?.ok === false) {
+      const message = typeof parsed.error === 'string' ? parsed.error : parsed.error?.message;
+      throw new Error(message?.trim() || 'agentapi 拒绝了请求');
+    }
+  }
+
+  #isAsUserUnsupportedError(err) {
+    if (!err) return false;
+    if (err.killed || err.code === 'ETIMEDOUT' || err.signal === 'SIGTERM') return false;
+    // Inspect ONLY agentapi's actual stdout/stderr (or non-execFile JSON error messages), NEVER
+    // Node execFile's `Command failed: .../agentapi send-message --as-user ...` command echo!
+    const rawMessage = String(err.message || '');
+    const cleanMessage = rawMessage.startsWith('Command failed:') ? '' : rawMessage;
+    const diagnostic = `${cleanMessage}\n${err.stdout || ''}\n${err.stderr || ''}`;
+    return /(?:--as-user\s+can\s+only\s+be\s+used\s+by\s+a\s+sidecar|only\s+be\s+used\s+by\s+a\s+sidecar|flag\s+provided\s+but\s+not\s+defined:\s*-+as-user|unknown\s+flag[^\n]*--as-user|unrecognized[^\n]*--as-user)/i.test(diagnostic);
+  }
+
   async sendMessage(
     conversationId,
     text,
@@ -206,9 +258,19 @@ export class AgentController {
       sessionMode = 'agent',
       attachments = [],
       metaStore = null,
+      asUser = false,
+      model = null,
     } = {}
   ) {
-    const materialized = this.materializeAttachments(conversationId, attachments, metaStore);
+    if (model && (!this.supportsMessageModel || !this.isSidecarRuntime())) {
+      throw Object.assign(new Error('当前桌面插件不支持在续聊时指定模型，请升级并重启 Antigravity。'), {
+        statusCode: 501, code: 'MESSAGE_MODEL_UNSUPPORTED',
+      });
+    }
+    const materialized = this.materializeAttachments(conversationId, attachments, metaStore, { keepStagingCopy: Boolean(model) });
+    if (model && materialized.length !== attachments.length) {
+      throw Object.assign(new Error('部分附件已过期，请重新上传后发送。'), { statusCode: 409, code: 'ATTACHMENT_EXPIRED' });
+    }
     const rawCleanText = String(text || '').trim();
     const cleanText = rawCleanText || (materialized.length > 0 ? `请查看附件：${materialized.map((a) => a.name).join('、')}` : '');
     if (!cleanText) throw new Error('消息内容不能为空');
@@ -216,7 +278,7 @@ export class AgentController {
       throw new Error(`未找到可执行的官方 agentapi: ${this.agentApiPath}`);
     }
 
-    if (metaStore && materialized.length > 0) {
+    if (!model && metaStore && materialized.length > 0) {
       metaStore.recordMessageAttachments(conversationId, clientMessageId, materialized);
     }
 
@@ -225,6 +287,103 @@ export class AgentController {
     const attachmentLinks = materialized.map((a) => `[附件: ${a.name}](file://${a.localPath})`);
     const attachmentNote = attachmentLinks.length > 0 ? `\n\n${attachmentLinks.join('\n')}` : '';
     const injectedUserText = `${cleanText}${attachmentNote}`;
+
+    // When replying to an active `ask_question` inside a managed Antigravity sidecar, prefer
+    // official `agentapi send-message --as-user` so the reply enters as native USER_INPUT rather
+    // than a queued SYSTEM_MESSAGE wakeup, without enqueueing a duplicate PreInvocation hook step.
+    // Preserve workspace, PLAN/BOOST/GOAL directives, and attachment read hints using the exact
+    // canonical tags that `stripUserWrapper` strips cleanly from displayed user bubbles.
+    if ((asUser || model) && this.isSidecarRuntime()) {
+      const asUserParts = [injectedUserText];
+      if (workspacePath) {
+        asUserParts.push(`[Workspace: ${workspacePath}]`);
+      }
+      if (sessionMode && MODE_DIRECTIVES[sessionMode]) {
+        asUserParts.push(MODE_DIRECTIVES[sessionMode]);
+      }
+      if (materialized.length > 0) {
+        const attLines = materialized.map((a) => `- ${a.localPath} (${a.name}, ${a.mimeType})`);
+        asUserParts.push(`The user has uploaded ${materialized.length} attachment(s) — inspect them directly with read_file:\n${attLines.join('\n')}`);
+      }
+      const asUserText = asUserParts.join('\n\n');
+      try {
+        const asUserArgs = [
+          'send-message',
+          '--as-user',
+          ...(model ? [`--model=${model}`] : []),
+          conversationId,
+          asUserText,
+        ];
+        const { stdout, stderr } = await this.execFn(this.agentApiPath, asUserArgs, {
+          timeout: 12_000,
+          maxBuffer: 1024 * 1024,
+        });
+        this.#assertAgentApiStdoutOk(stdout);
+        const persistenceWarnings = [];
+        if (model) {
+          // The in-flight row already carries the attachment preview. Bind its permanent
+          // message ID only after acceptance so a rejected request cannot claim a retry.
+          // Never turn an already-accepted Desktop send into an error if local disk metadata fails (e.g. ENOSPC).
+          if (materialized.length) {
+            try {
+              metaStore?.recordMessageAttachments(conversationId, clientMessageId, materialized);
+            } catch (metaErr) {
+              const msg = metaErr?.code || metaErr?.message || 'attachment_metadata_failed';
+              persistenceWarnings.push(`attachment_metadata:${msg}`);
+              console.error('[LevityBridge] Non-fatal post-send attachment metadata error:', metaErr?.message || metaErr);
+            }
+          }
+          for (const item of materialized) {
+            try {
+              const staged = metaStore?.consumeStagedUpload(item.id);
+              if (staged && staged.stagedPath !== item.localPath) {
+                try { unlinkSync(staged.stagedPath); } catch { /* already consumed */ }
+              }
+            } catch (consumeErr) {
+              const msg = consumeErr?.code || consumeErr?.message || 'consume_staged_upload_failed';
+              persistenceWarnings.push(`consume_staged_upload:${msg}`);
+              console.error('[LevityBridge] Non-fatal post-send consumeStagedUpload error:', consumeErr?.message || consumeErr);
+            }
+          }
+        }
+        return {
+          ok: true,
+          conversationId,
+          clientMessageId,
+          attachments: materialized,
+          deliveredAsUser: true,
+          ...(model ? { model } : {}),
+          ...(persistenceWarnings.length > 0 ? { warnings: persistenceWarnings } : {}),
+          rawOutput: (stdout || stderr || '').trim(),
+        };
+      } catch (asUserErr) {
+        // A model-aware send must never fall through to a second, unpinned wakeup.
+        if (model) {
+          const isTimeout = Boolean(asUserErr.killed || asUserErr.signal || asUserErr.code === 'ETIMEDOUT');
+          const diagnostic = [asUserErr.stderr, asUserErr.stdout,
+            String(asUserErr.message).startsWith('Command failed:') ? '' : asUserErr.message].join('\n');
+          if (!isTimeout && /failed to fetch available models/i.test(diagnostic)) {
+            throw Object.assign(new Error('未能获取桌面模型列表，消息未发送。请刷新后重试。'), {
+              statusCode: 503, code: 'MODEL_CATALOG_UNAVAILABLE',
+            });
+          }
+          if (!isTimeout &&
+              /no available model for|unknown model|model not found|invalid model|model .*unavailable|unsupported model/i.test(diagnostic)) {
+            throw Object.assign(new Error('桌面端拒绝了此模型，请刷新模型列表并重新选择。'), {
+              statusCode: 409, code: 'MESSAGE_MODEL_UNAVAILABLE',
+            });
+          }
+          throw Object.assign(new Error('无法确认发送结果，请先刷新会话。'), {
+            statusCode: 504, code: 'SEND_OUTCOME_AMBIGUOUS',
+          });
+        }
+        // Only fall back to legacy wakeup when `--as-user` itself is rejected/unsupported;
+        // NEVER blindly resend on timeout or transport ambiguity where delivery may have succeeded.
+        if (!this.#isAsUserUnsupportedError(asUserErr)) {
+          throw asUserErr;
+        }
+      }
+    }
 
     const systemDirective = this.buildSystemDirective({
       workspacePath,
@@ -251,17 +410,24 @@ export class AgentController {
       conversationId,
       payload,
     ];
-    const { stdout, stderr } = await this.execFn(this.agentApiPath, args, {
-      timeout: 12_000,
-      maxBuffer: 1024 * 1024,
-    });
-    return {
-      ok: true,
-      conversationId,
-      clientMessageId,
-      attachments: materialized,
-      rawOutput: (stdout || stderr || '').trim(),
-    };
+    try {
+      const { stdout, stderr } = await this.execFn(this.agentApiPath, args, {
+        timeout: 12_000,
+        maxBuffer: 1024 * 1024,
+      });
+      this.#assertAgentApiStdoutOk(stdout);
+      return {
+        ok: true,
+        conversationId,
+        clientMessageId,
+        attachments: materialized,
+        deliveredAsUser: false,
+        rawOutput: (stdout || stderr || '').trim(),
+      };
+    } catch (err) {
+      metaStore?.removeHookInjection?.(conversationId, clientMessageId);
+      throw err;
+    }
   }
 
   async switchConversationModel(conversationId, targetModelId) {
@@ -416,15 +582,37 @@ export class AgentController {
     }
 
     const clientMessageId = `ios-init-${Date.now()}`;
+    const persistenceWarnings = [];
     let finalAttachments = [];
     if (conversationId && attachments.length > 0) {
-      // Copy into `<convDir>/.user_uploaded/` so mobile UI can serve them cleanly too, while keeping staging path valid for in-flight first turn
-      finalAttachments = this.materializeAttachments(conversationId, attachments, metaStore, { keepStagingCopy: true });
-      if (metaStore) {
-        metaStore.recordMessageAttachments(conversationId, clientMessageId, finalAttachments);
+      // Copy into `<convDir>/.user_uploaded/` so mobile UI can serve them cleanly too, while keeping staging path valid for in-flight first turn.
+      // Desktop already created the conversation — NEVER throw on post-create disk-full / metadata errors (prevents duplicate creation on retry).
+      try {
+        finalAttachments = this.materializeAttachments(conversationId, attachments, metaStore, { keepStagingCopy: true });
+      } catch (matErr) {
+        const msg = matErr?.code || matErr?.message || 'attachment_materialize_failed';
+        persistenceWarnings.push(`attachment_copy:${msg}`);
+        console.error('[LevityBridge] Non-fatal post-create attachment materialize error:', matErr?.message || matErr);
+      }
+      if (metaStore && finalAttachments.length > 0) {
+        try {
+          metaStore.recordMessageAttachments(conversationId, clientMessageId, finalAttachments);
+        } catch (recErr) {
+          const msg = recErr?.code || recErr?.message || 'attachment_metadata_failed';
+          persistenceWarnings.push(`attachment_metadata:${msg}`);
+          console.error('[LevityBridge] Non-fatal post-create attachment metadata error:', recErr?.message || recErr);
+        }
       }
     }
-    if (resolvedWorkspace) metaStore?.rememberRecentWorkspace(resolvedWorkspace);
+    if (resolvedWorkspace) {
+      try {
+        metaStore?.rememberRecentWorkspace(resolvedWorkspace);
+      } catch (wsErr) {
+        const msg = wsErr?.code || wsErr?.message || 'recent_workspace_failed';
+        persistenceWarnings.push(`recent_workspace:${msg}`);
+        console.error('[LevityBridge] Non-fatal post-create recent workspace error:', wsErr?.message || wsErr);
+      }
+    }
 
     return {
       ok: true,
@@ -433,6 +621,7 @@ export class AgentController {
       workspacePath: resolvedWorkspace || null,
       clientMessageId,
       attachments: finalAttachments,
+      ...(persistenceWarnings.length > 0 ? { warnings: persistenceWarnings } : {}),
     };
   }
 }

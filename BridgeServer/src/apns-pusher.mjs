@@ -23,35 +23,128 @@ export function hashDeviceToken(token) {
   return createHash('sha256').update(String(token).toLowerCase()).digest('hex').slice(0, 24);
 }
 
+function firstNonBlankString(...values) {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim().length > 0) return val.trim();
+  }
+  return '';
+}
+
+function parseStrictBooleanEnv(raw) {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!s) return { set: false, valid: true, value: false };
+  if (['1', 'true', 'yes'].includes(s)) return { set: true, valid: true, value: true };
+  if (['0', 'false', 'no'].includes(s)) return { set: true, valid: true, value: false };
+  return { set: true, valid: false, value: false, raw: s };
+}
+
 export class ApnsPusher {
   constructor({
     metaStore,
-    keyPath = process.env.LEVITY_APNS_KEY_PATH || process.env.ANTIGRAVITYZ_APNS_KEY_PATH || '',
-    keyId = process.env.LEVITY_APNS_KEY_ID || process.env.ANTIGRAVITYZ_APNS_KEY_ID || '',
-    teamId = process.env.LEVITY_APNS_TEAM_ID || process.env.ANTIGRAVITYZ_APNS_TEAM_ID || '',
-    bundleId = process.env.LEVITY_APNS_BUNDLE_ID || process.env.ANTIGRAVITYZ_APNS_BUNDLE_ID || 'xyz.spaceshuttle.antigravityz',
+    keyPath = firstNonBlankString(process.env.LEVITY_APNS_KEY_PATH, process.env.ANTIGRAVITYZ_APNS_KEY_PATH),
+    keyId = firstNonBlankString(process.env.LEVITY_APNS_KEY_ID, process.env.ANTIGRAVITYZ_APNS_KEY_ID),
+    teamId = firstNonBlankString(process.env.LEVITY_APNS_TEAM_ID, process.env.ANTIGRAVITYZ_APNS_TEAM_ID),
+    bundleId = firstNonBlankString(process.env.LEVITY_APNS_BUNDLE_ID, process.env.ANTIGRAVITYZ_APNS_BUNDLE_ID) || 'xyz.spaceshuttle.antigravityz',
     relayUrl = process.env.LEVITY_PUSH_RELAY_URL ?? 'https://push.spaceshuttle.xyz/v1/push',
-    relayKey = process.env.LEVITY_PUSH_RELAY_KEY || '',
-    defaultEnv = process.env.LEVITY_APNS_ENV || process.env.ANTIGRAVITYZ_APNS_ENV || 'production',
+    relayKey = firstNonBlankString(process.env.LEVITY_PUSH_RELAY_KEY),
+    defaultEnv = firstNonBlankString(process.env.LEVITY_APNS_ENV, process.env.ANTIGRAVITYZ_APNS_ENV) || 'production',
+    transport,
+    requireDirect,
     sendFn = null,
   } = {}) {
     this.metaStore = metaStore;
-    this.keyPath = keyPath;
-    this.keyId = keyId;
-    this.teamId = teamId;
-    this.bundleId = bundleId;
-    const rawRelay = String(relayUrl || '').trim();
+    this.keyPath = String(keyPath || '').trim();
+    this.keyId = String(keyId || '').trim();
+    this.teamId = String(teamId || '').trim();
+    this.bundleId = String(bundleId || '').trim() || 'xyz.spaceshuttle.antigravityz';
+    const rawRelay = String(relayUrl ?? '').trim();
     this.relayUrl = rawRelay && rawRelay.toLowerCase() !== 'off' ? rawRelay : '';
     this.relayKey = String(relayKey || '').trim();
     this.defaultEnv = defaultEnv === 'sandbox' ? 'sandbox' : 'production';
+    this.configError = null;
+
+    // Resolve transport: ignore blank env vars, but fail closed if caller explicitly passed
+    // a non-undefined empty/non-string/unrecognized value so typos NEVER fall back to public relay.
+    const envTransport = firstNonBlankString(process.env.LEVITY_APNS_TRANSPORT, process.env.ANTIGRAVITYZ_APNS_TRANSPORT);
+    if (transport === undefined) {
+      const t = (envTransport || 'auto').toLowerCase();
+      if (['auto', 'direct', 'relay', 'disabled'].includes(t)) {
+        this.requestedTransport = t;
+      } else {
+        this.requestedTransport = 'disabled';
+        this.configError = 'invalid_apns_transport';
+        console.error(`[Levity APNs] Invalid APNs transport "${t}"; failing closed to disabled.`);
+      }
+    } else if (typeof transport !== 'string' || !transport.trim()) {
+      this.requestedTransport = 'disabled';
+      this.configError = 'invalid_apns_transport';
+      console.error('[Levity APNs] Invalid empty/non-string APNs transport; failing closed to disabled.');
+    } else {
+      const t = transport.trim().toLowerCase();
+      if (['auto', 'direct', 'relay', 'disabled'].includes(t)) {
+        this.requestedTransport = t;
+      } else {
+        this.requestedTransport = 'disabled';
+        this.configError = 'invalid_apns_transport';
+        console.error(`[Levity APNs] Invalid APNs transport "${t}"; failing closed to disabled.`);
+      }
+    }
+
+    // Resolve requireDirect strictly: invalid explicit boolean/env values fail closed to disabled (never silently false -> relay).
+    let resolvedRequireDirect = false;
+    if (requireDirect === undefined) {
+      const envReq = parseStrictBooleanEnv(
+        firstNonBlankString(process.env.LEVITY_APNS_REQUIRE_DIRECT, process.env.ANTIGRAVITYZ_APNS_REQUIRE_DIRECT)
+      );
+      if (!envReq.valid) {
+        this.requestedTransport = 'disabled';
+        this.configError = this.configError || 'invalid_apns_require_direct';
+        resolvedRequireDirect = true;
+        console.error(`[Levity APNs] Invalid APNs requireDirect env value "${envReq.raw}"; failing closed to disabled.`);
+      } else {
+        resolvedRequireDirect = envReq.value;
+      }
+    } else if (typeof requireDirect === 'boolean') {
+      resolvedRequireDirect = requireDirect;
+    } else {
+      this.requestedTransport = 'disabled';
+      this.configError = this.configError || 'invalid_apns_require_direct';
+      resolvedRequireDirect = true;
+      console.error('[Levity APNs] Invalid non-boolean APNs requireDirect option; failing closed to disabled.');
+    }
+
+    this.requireDirect = resolvedRequireDirect || this.requestedTransport === 'direct';
     this.sendFn = sendFn;
 
     this.privateKeyPem = '';
-    if (this.keyPath && existsSync(this.keyPath)) {
-      try {
-        this.privateKeyPem = readFileSync(this.keyPath, 'utf-8');
-      } catch (err) {
-        console.warn('[Levity APNs] Unable to read APNs key file:', err?.message);
+    const hasAnyDirectField = Boolean(this.keyPath || this.keyId || this.teamId);
+    // Strict privacy boundary: if the host explicitly requested direct APNs OR configured
+    // direct APNs credentials, NEVER silently fall back to the public push relay on key/config errors.
+    this.directEnforced = this.requireDirect || (this.requestedTransport === 'auto' && hasAnyDirectField);
+
+    if (this.requestedTransport !== 'relay' && this.requestedTransport !== 'disabled') {
+      if (this.keyPath) {
+        if (!existsSync(this.keyPath)) {
+          this.configError = 'direct_apns_key_missing';
+          console.error(`[Levity APNs] Direct APNs key file not found at ${this.keyPath}; refusing relay fallback.`);
+        } else {
+          try {
+            const pem = readFileSync(this.keyPath, 'utf-8');
+            if (!pem || !pem.trim()) {
+              this.configError = 'direct_apns_key_empty';
+              console.error(`[Levity APNs] Direct APNs key file is empty at ${this.keyPath}; refusing relay fallback.`);
+            } else {
+              this.privateKeyPem = pem;
+            }
+          } catch (err) {
+            this.configError = 'direct_apns_key_unreadable';
+            console.error('[Levity APNs] Unable to read direct APNs key file; refusing relay fallback:', err?.message);
+          }
+        }
+      }
+      if (this.directEnforced && !this.configError && !this.hasDirectKey()) {
+        this.configError = 'direct_apns_incomplete_config';
+        console.error('[Levity APNs] Direct APNs configuration is incomplete (keyPath/keyId/teamId/bundleId); refusing relay fallback.');
       }
     }
 
@@ -64,9 +157,30 @@ export class ApnsPusher {
     return Boolean(this.privateKeyPem && this.keyId && this.teamId && this.bundleId);
   }
 
+  getTransportMode() {
+    if (this.requestedTransport === 'disabled') return 'disabled';
+    if (this.requestedTransport === 'relay') {
+      return this.relayUrl ? 'relay' : 'disabled';
+    }
+    if (this.directEnforced) {
+      return this.hasDirectKey() && !this.configError ? 'direct' : 'disabled';
+    }
+    if (this.hasDirectKey()) return 'direct';
+    if (this.relayUrl) return 'relay';
+    return 'disabled';
+  }
+
+  getConfigError() {
+    return this.configError;
+  }
+
   isConfigured() {
+    if (this.requestedTransport === 'disabled') return false;
+    if (this.directEnforced && (!this.hasDirectKey() || Boolean(this.configError))) {
+      return false;
+    }
     if (this.sendFn) return true;
-    return this.hasDirectKey() || Boolean(this.relayUrl);
+    return this.getTransportMode() !== 'disabled';
   }
 
   updatePresence({ deviceId, active = true, visibleConversationId = null }) {
@@ -83,8 +197,9 @@ export class ApnsPusher {
     });
   }
 
-  isConversationActivelyViewed(conversationId) {
-    if (!conversationId) return false;
+  getActiveViewerDeviceIds(conversationId) {
+    const viewers = new Set();
+    if (!conversationId) return viewers;
     const now = Date.now();
     for (const [id, entry] of this.presenceByDevice.entries()) {
       if (now >= entry.expiresAt) {
@@ -92,10 +207,18 @@ export class ApnsPusher {
         continue;
       }
       if (entry.active && entry.visibleConversationId === conversationId) {
-        return true;
+        viewers.add(id);
       }
     }
-    return false;
+    return viewers;
+  }
+
+  getActiveViewerCount(conversationId) {
+    return this.getActiveViewerDeviceIds(conversationId).size;
+  }
+
+  isConversationActivelyViewed(conversationId) {
+    return this.getActiveViewerCount(conversationId) > 0;
   }
 
   #buildJwt() {
@@ -153,14 +276,18 @@ export class ApnsPusher {
   }
 
   async #sendSingleHttp2({ token, environment, payload, collapseId }) {
+    if (!this.isConfigured()) {
+      return { skipped: true, reason: this.configError || 'apns_not_configured' };
+    }
     if (this.sendFn) {
       return this.sendFn({ token, environment, payload, collapseId, bundleId: this.bundleId });
     }
-    if (!this.hasDirectKey() && this.relayUrl) {
+    const mode = this.getTransportMode();
+    if (mode === 'relay') {
       return this.#sendViaRelay({ token, environment, payload, collapseId });
     }
-    if (!this.hasDirectKey()) {
-      return { skipped: true, reason: 'apns_not_configured' };
+    if (mode !== 'direct' || !this.hasDirectKey()) {
+      return { skipped: true, reason: this.configError || 'apns_not_configured' };
     }
 
     const env = environment === 'sandbox' ? 'sandbox' : (environment === 'production' ? 'production' : this.defaultEnv);
@@ -318,6 +445,14 @@ export class ApnsPusher {
         payload,
         collapseId,
       });
+      if (res.sent && !dev.environmentConfirmed) {
+        this.metaStore?.registerPushDevice?.({
+          token: dev.token,
+          environment: dev.environment || this.defaultEnv,
+          deviceId: dev.deviceId,
+          environmentConfirmed: true,
+        });
+      }
       // Automatic fallback if Xcode Debug token hit production endpoint or vice versa
       if (!res.sent && res.reason === 'BadDeviceToken' && !dev.environmentConfirmed) {
         const altEnv = (dev.environment || this.defaultEnv) === 'sandbox' ? 'production' : 'sandbox';
@@ -329,12 +464,15 @@ export class ApnsPusher {
         });
         if (retryRes.sent) {
           res = retryRes;
-          this.metaStore?.registerPushDevice({
+          this.metaStore?.registerPushDevice?.({
             token: dev.token,
             environment: altEnv,
             deviceId: dev.deviceId,
             environmentConfirmed: true,
           });
+        } else if (!retryRes.permanent) {
+          // Do not prune device token if the alternate-environment check failed transiently.
+          res = retryRes;
         }
       }
 
