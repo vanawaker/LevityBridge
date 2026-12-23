@@ -13,7 +13,7 @@ import { constants as zlibConstants, deflateRawSync, inflateRawSync } from 'node
 import { AgentController } from '../src/agent-controller.mjs';
 import { ApnsPusher } from '../src/apns-pusher.mjs';
 import { BrainScanner, isSilentReplyText, parseAskQuestionArgs, sanitizeAssistantLeakedTail, uriToPath } from '../src/brain-scanner.mjs';
-import { BridgeServer, discoverNetworkAddresses, isTailscaleCgnatIPv4 } from '../src/bridge-server.mjs';
+import { BridgeServer, discoverNetworkAddresses, formatConversationAlertTitle, isTailscaleCgnatIPv4 } from '../src/bridge-server.mjs';
 import { BridgeUpdater, compareSemver, isTrustedOriginUrl } from '../src/bridge-updater.mjs';
 import { ConversationService, ConversationServiceError } from '../src/conversation-service.mjs';
 import { MetaStore } from '../src/meta-store.mjs';
@@ -1009,8 +1009,8 @@ test('BridgeServer handles Desktop titles, PreInvocation userMessage injection, 
       assert.ok(pushedAlerts.length >= 1);
       const lastPush = pushedAlerts[pushedAlerts.length - 1];
       assert.equal(lastPush.payload.conversationId, rootConvId);
-      assert.equal(lastPush.payload.aps.alert.title, 'Levity');
-      assert.equal(lastPush.payload.aps.alert.subtitle, 'Demo Sync Module');
+      assert.equal(lastPush.payload.aps.alert.title, 'Demo Sync Module');
+      assert.equal(lastPush.payload.aps.alert.subtitle, undefined);
 
       // Binary attachment upload + message send + upload download
       const samplePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
@@ -10116,4 +10116,195 @@ test('v1.3.0 Codex Round-3 regressions: real AgentController createConversation 
   scanner.setBlockedResourcePaths([delayedSecret]);
   const afterBlock = scanner.listArtifacts(preScanDir, null, preScanConv);
   assert.equal(afterBlock.some((a) => a.name === 'late-blocked.md'), false, 'Updating blockedResourcePaths must invalidate stale artifactsCache');
+});
+
+test('Conversation notifications use the session title directly instead of a redundant Levity heading', async (t) => {
+  // 1. Unit cases for formatConversationAlertTitle (including upstream lone-surrogate repair)
+  assert.equal(formatConversationAlertTitle('API 联调助手'), 'API 联调助手');
+  assert.equal(formatConversationAlertTitle('API 联调助手', '执行异常'), 'API 联调助手 · 执行异常');
+  assert.equal(formatConversationAlertTitle('API 联调助手', '选择方案'), 'API 联调助手 · 选择方案');
+  assert.equal(formatConversationAlertTitle('选择方案', '选择方案'), '选择方案');
+  assert.equal(formatConversationAlertTitle(''), 'Levity');
+  assert.equal(formatConversationAlertTitle('Antigravity'), 'Levity');
+  assert.equal(formatConversationAlertTitle('Levity'), 'Levity');
+  assert.equal(formatConversationAlertTitle('Antigravity', '执行异常'), '执行异常');
+  assert.equal(formatConversationAlertTitle('Levity', '需要确认'), '需要确认');
+
+  // Upstream UTF-16 slice leaving a lone surrogate MUST be repaired to well-formed Unicode
+  const brokenTitle = `${'a'.repeat(79)}🚀`.slice(0, 80);
+  assert.equal(brokenTitle.isWellFormed(), false);
+  const repairedTitle = formatConversationAlertTitle(brokenTitle);
+  assert.equal(repairedTitle.isWellFormed(), true);
+  assert.ok(repairedTitle.length <= 80);
+  const repairedWithSuffix = formatConversationAlertTitle(brokenTitle, '执行异常');
+  assert.equal(repairedWithSuffix.isWellFormed(), true);
+  assert.ok(repairedWithSuffix.length <= 80);
+  assert.ok(repairedWithSuffix.endsWith(' · 执行异常'));
+
+  // UTF-16 <= 80 cap preserves status suffix and never splits surrogate pairs (emoji)
+  const emojiLongTitle = `${'🚀'.repeat(45)} Release`;
+  const capped = formatConversationAlertTitle(emojiLongTitle, '执行异常');
+  assert.ok(capped.length <= 80, `Expected UTF-16 length <= 80, got ${capped.length}`);
+  assert.ok(capped.endsWith(' · 执行异常'), `Expected suffix preserved, got ${capped}`);
+  assert.equal(capped.isWellFormed(), true, 'Must not split UTF-16 surrogate pairs');
+
+  // 2. End-to-end BridgeServer + real ApnsPusher (via sendFn, preserving real dedupe & aps.alert formatting)
+  const sandbox = mkdtempSync(join(tmpdir(), 'levity-alert-title-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+  const appData = join(sandbox, 'antigravity');
+  const annDir = join(appData, 'annotations');
+  const stateDir = join(sandbox, 'state');
+  const convId = 'd1111111-2222-4333-8444-555555555501';
+  const untitledId = 'd1111111-2222-4333-8444-555555555502';
+  const archivedConvId = 'd1111111-2222-4333-8444-555555555503';
+  mkdirSync(annDir, { recursive: true });
+  for (const id of [convId, untitledId, archivedConvId]) {
+    mkdirSync(join(appData, 'brain', id, '.system_generated', 'logs'), { recursive: true });
+  }
+
+  writeFileSync(join(annDir, `${convId}.pbtxt`), 'title:"项目构建助手"\n');
+  writeFileSync(join(annDir, `${untitledId}.pbtxt`), 'title:"Antigravity"\n');
+  writeFileSync(join(annDir, `${archivedConvId}.pbtxt`), 'title:"归档巡检任务" archived:true\n');
+  const writeSteps = (id, steps) => {
+    const file = join(appData, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    writeFileSync(file, `${steps.map((s) => JSON.stringify(s)).join('\n')}\n`);
+  };
+  const t0 = new Date(Date.now() - 5000).toISOString();
+  const t1 = new Date(Date.now() - 2000).toISOString();
+  const baseSteps = [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: t0, content: '帮我跑一下单测' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: t1, content: '全部单测通过了。' },
+  ];
+  writeSteps(convId, baseSteps);
+  writeSteps(untitledId, [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: t0, content: 'hello' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: t1, content: 'hi there' },
+  ]);
+  writeSteps(archivedConvId, [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: t0, content: '执行归档巡检' },
+  ]);
+
+  const metaStore = new MetaStore({ stateDir });
+  metaStore.registerPushDevice({ token: 'a'.repeat(64), environment: 'production', deviceId: 'ios-alert-test', environmentConfirmed: true });
+  const scanner = new BrainScanner({ projectsRoot: sandbox, appDataDirs: [appData], metaStore });
+  const sentPayloads = [];
+  const apnsPusher = new ApnsPusher({
+    metaStore,
+    transport: 'relay',
+    requireDirect: false,
+    sendFn: async (req) => {
+      sentPayloads.push(req);
+      return { sent: true, status: 200 };
+    },
+  });
+  const bridge = new BridgeServer({
+    port: 0,
+    host: '127.0.0.1',
+    metaStore,
+    brainScanner: scanner,
+    apnsPusher,
+    agentController: { isAvailable: () => false },
+    pollIntervalMs: 60_000,
+  });
+  await bridge.start();
+  t.after(() => bridge.stop());
+
+  const port = bridge.getBoundPort();
+  const endpoint = `http://127.0.0.1:${port}/internal/hook`;
+  const headers = { 'Content-Type': 'application/json', 'x-antigravityz-hook-secret': metaStore.getHookSecret() };
+  await bridge.pollChanges();
+
+  const waitForPayloads = async (expectedCount) => {
+    for (let i = 0; i < 40; i += 1) {
+      if (sentPayloads.length >= expectedCount) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+
+  // Case A: Named session normal completion -> aps.alert.title = session title, subtitle omitted
+  const r1 = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ hookEventName: 'Stop', conversationId: convId, continuationActive: false }),
+  });
+  assert.equal(r1.status, 200);
+  await waitForPayloads(1);
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].payload.aps.alert.title, '项目构建助手');
+  assert.equal(sentPayloads[0].payload.aps.alert.subtitle, undefined);
+  assert.equal(sentPayloads[0].payload.aps.alert.body, '全部单测通过了。');
+  const wsEv1 = bridge.ringBuffer.filter((e) => e.type === 'notification_event').at(-1);
+  assert.equal(wsEv1?.notificationTitle, '项目构建助手');
+  assert.equal(wsEv1?.notificationSubtitle, '');
+
+  // Case B: Distinct failed turn on named session -> aps.alert.title = '项目构建助手 · 执行异常', subtitle omitted
+  writeSteps(convId, [
+    ...baseSteps,
+    { step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: new Date().toISOString(), content: '再跑一次构建' },
+  ]);
+  const r2 = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ hookEventName: 'Stop', conversationId: convId, continuationActive: false, terminationReason: 'ERROR' }),
+  });
+  assert.equal(r2.status, 200);
+  await waitForPayloads(2);
+  assert.equal(sentPayloads.length, 2);
+  assert.equal(sentPayloads[1].payload.aps.alert.title, '项目构建助手 · 执行异常');
+  assert.equal(sentPayloads[1].payload.aps.alert.subtitle, undefined);
+  assert.equal(sentPayloads[1].payload.aps.alert.body, '会话执行过程中遇到错误');
+
+  // Case C: Placeholder 'Antigravity' title fallback -> aps.alert.title = 'Levity', subtitle omitted
+  const r3 = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ hookEventName: 'Stop', conversationId: untitledId, continuationActive: false }),
+  });
+  assert.equal(r3.status, 200);
+  await waitForPayloads(3);
+  assert.equal(sentPayloads.length, 3);
+  assert.equal(sentPayloads[2].payload.aps.alert.title, 'Levity');
+  assert.equal(sentPayloads[2].payload.aps.alert.subtitle, undefined);
+
+  // Case D: Active conversation pending interaction (ask_question) -> exact '项目构建助手 · 等待你的确认', subtitle omitted
+  const r4 = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: convId,
+      toolName: 'ask_question',
+      toolInput: {
+        questions: [{ question: '选哪种发布策略？', options: ['灰度', '全量'] }],
+      },
+    }),
+  });
+  assert.equal(r4.status, 200);
+  await bridge.pollChanges();
+  await waitForPayloads(4);
+  assert.equal(sentPayloads.length, 4);
+  assert.equal(sentPayloads[3].payload.kind, 'action_required');
+  assert.equal(sentPayloads[3].payload.aps.alert.title, '项目构建助手 · 等待你的确认');
+  assert.equal(sentPayloads[3].payload.aps.alert.subtitle, undefined);
+
+  // Case E: Running archived conversation pending interaction -> exact '归档巡检任务 · 等待你的确认', subtitle omitted
+  const r5 = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: archivedConvId,
+      toolName: 'ask_question',
+      toolInput: {
+        questions: [{ question: '是否继续巡检？', options: ['继续', '跳过'] }],
+      },
+    }),
+  });
+  assert.equal(r5.status, 200);
+  await bridge.pollChanges();
+  await waitForPayloads(5);
+  assert.equal(sentPayloads.length, 5);
+  assert.equal(sentPayloads[4].payload.kind, 'action_required');
+  assert.equal(sentPayloads[4].payload.aps.alert.title, '归档巡检任务 · 等待你的确认');
+  assert.equal(sentPayloads[4].payload.aps.alert.subtitle, undefined);
 });

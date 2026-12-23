@@ -41,6 +41,46 @@ import {
 } from './workspace-paths.mjs';
 
 const execFileAsync = promisify(execFile);
+const ALERT_TITLE_MAX_UTF16 = 80;
+
+function truncateUtf16Safe(text, maxUtf16) {
+  const s = String(text || '');
+  if (s.length <= maxUtf16) return s;
+  if (maxUtf16 <= 1) return maxUtf16 === 1 ? '…' : '';
+  let out = '';
+  const limit = maxUtf16 - 1;
+  for (const ch of s) {
+    if (out.length + ch.length > limit) break;
+    out += ch;
+  }
+  return `${out.trimEnd()}…`;
+}
+
+export function formatConversationAlertTitle(conversationTitle, suffix = '') {
+  const rawTitle = stripInlineAttachmentMarkdown(typeof conversationTitle === 'string' ? conversationTitle : '')
+    .toWellFormed()
+    .replace(/\s+/g, ' ')
+    .trim();
+  const cleanTitle =
+    rawTitle && rawTitle !== 'Antigravity' && rawTitle !== 'Levity' ? rawTitle : '';
+  const cleanSuffix = stripInlineAttachmentMarkdown(typeof suffix === 'string' ? suffix : '')
+    .toWellFormed()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleanTitle && cleanSuffix) {
+    if (cleanTitle === cleanSuffix) return truncateUtf16Safe(cleanTitle, ALERT_TITLE_MAX_UTF16);
+    const sep = ' · ';
+    if (cleanTitle.length + sep.length + cleanSuffix.length <= ALERT_TITLE_MAX_UTF16) {
+      return `${cleanTitle}${sep}${cleanSuffix}`;
+    }
+    const cappedSuffix = cleanSuffix.length > 30 ? truncateUtf16Safe(cleanSuffix, 30) : cleanSuffix;
+    const maxTitleUtf16 = Math.max(12, ALERT_TITLE_MAX_UTF16 - cappedSuffix.length - sep.length);
+    return `${truncateUtf16Safe(cleanTitle, maxTitleUtf16)}${sep}${cappedSuffix}`;
+  }
+  if (cleanTitle) return truncateUtf16Safe(cleanTitle, ALERT_TITLE_MAX_UTF16);
+  if (cleanSuffix) return truncateUtf16Safe(cleanSuffix, ALERT_TITLE_MAX_UTF16);
+  return 'Levity';
+}
 const THUMB_CACHE_DIR = join(tmpdir(), 'antigravityz-thumbs');
 const THUMB_SUPPORTED_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.heic']);
 const inflightThumbs = new Map();
@@ -780,11 +820,19 @@ export class BridgeServer {
   }
 
   async #dispatchAlert({ conversationId, title, subtitle = '', body, kind, eventKey }) {
+    const cleanTitle =
+      stripInlineAttachmentMarkdown(typeof title === 'string' ? title : '')
+        .toWellFormed()
+        .replace(/\s+/g, ' ')
+        .trim() || 'Levity';
     const preview = body == null ? body : stripInlineAttachmentMarkdown(body);
-    const cleanSubtitle = stripInlineAttachmentMarkdown(subtitle);
+    const cleanSubtitle = stripInlineAttachmentMarkdown(subtitle)
+      .toWellFormed()
+      .replace(/\s+/g, ' ')
+      .trim();
     this.emitEvent('notification_event', {
       conversationId,
-      notificationTitle: title,
+      notificationTitle: cleanTitle,
       notificationSubtitle: cleanSubtitle,
       notificationBody: preview,
       notificationKind: kind,
@@ -792,7 +840,7 @@ export class BridgeServer {
     const badgeCount = Math.max(1, this.lastUnreadCount || 0);
     await this.apnsPusher.notifyConversation({
       conversationId,
-      title,
+      title: cleanTitle,
       subtitle: cleanSubtitle,
       body: preview,
       kind,
@@ -888,13 +936,10 @@ export class BridgeServer {
             const key = `${conv.id}:${conv.pendingInteraction.kind}:${conv.pendingInteraction.id}`;
             if (!this.notifiedInteractions.has(key)) {
               this.notifiedInteractions.add(key);
-              const subParts = [];
-              if (conv.title && conv.title !== 'Antigravity' && conv.title !== 'Levity') subParts.push(conv.title);
-              if (conv.pendingInteraction.title) subParts.push(conv.pendingInteraction.title);
               void this.#dispatchAlert({
                 conversationId: conv.id,
-                title: 'Levity',
-                subtitle: subParts.join(' · '),
+                title: formatConversationAlertTitle(conv.title, conv.pendingInteraction.title),
+                subtitle: '',
                 body: conv.pendingInteraction.prompt,
                 kind: 'action_required',
                 eventKey: key,
@@ -929,13 +974,10 @@ export class BridgeServer {
           const key = `${conv.id}:${conv.pendingInteraction.kind}:${conv.pendingInteraction.id}`;
           if (!this.notifiedInteractions.has(key)) {
             this.notifiedInteractions.add(key);
-            const subParts = [];
-            if (conv.title && conv.title !== 'Antigravity' && conv.title !== 'Levity') subParts.push(conv.title);
-            if (conv.pendingInteraction.title) subParts.push(conv.pendingInteraction.title);
             void this.#dispatchAlert({
               conversationId: conv.id,
-              title: 'Levity',
-              subtitle: subParts.join(' · '),
+              title: formatConversationAlertTitle(conv.title, conv.pendingInteraction.title),
+              subtitle: '',
               body: conv.pendingInteraction.prompt,
               kind: 'action_required',
               eventKey: key,
@@ -1958,16 +2000,13 @@ export class BridgeServer {
                       bodyText = LEAKED_ASSISTANT_PREVIEW_FALLBACK;
                     }
                     const kind = isErrorStop ? 'error' : 'completed';
-                    const subParts = [];
-                    if (detail.title && detail.title !== 'Antigravity' && detail.title !== 'Levity') subParts.push(detail.title);
-                    if (kind === 'error') subParts.push('执行异常');
                     const eventStep = isErrorStop
                       ? (currentTurnError?.stepIndex ?? currentTurnAssistant?.stepIndex ?? lastTriggerStepIndex)
                       : (currentTurnAssistant?.stepIndex ?? lastTriggerStepIndex);
                     await this.#dispatchAlert({
                       conversationId: convId,
-                      title: 'Levity',
-                      subtitle: subParts.join(' · '),
+                      title: formatConversationAlertTitle(detail.title, kind === 'error' ? '执行异常' : ''),
+                      subtitle: '',
                       body: bodyText,
                       kind,
                       eventKey: `stop:${convId}:${detail.items.length}:${eventStep}`,
