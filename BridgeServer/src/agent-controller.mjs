@@ -146,7 +146,9 @@ export class AgentController {
     for (const item of rawAttachments) {
       const uploadId = typeof item === 'string' ? item : item?.uploadId || item?.id;
       const staged = uploadId && metaStore ? metaStore.getStagedUpload(uploadId) : null;
-      const srcPath = staged?.stagedPath || item?.stagedPath;
+      // When metaStore is present (all server requests), ONLY trust server-registered staged uploads.
+      // Never accept arbitrary client-supplied filesystem paths (`item.stagedPath`).
+      const srcPath = metaStore ? staged?.stagedPath : (staged?.stagedPath || item?.stagedPath);
       if (!srcPath || !existsSync(srcPath)) continue;
 
       const fileName = staged?.fileName || item?.fileName || `upload_${Date.now()}`;
@@ -260,15 +262,17 @@ export class AgentController {
       metaStore = null,
       asUser = false,
       model = null,
+      preserveAsUser = false,
     } = {}
   ) {
-    if (model && (!this.supportsMessageModel || !this.isSidecarRuntime())) {
+    const strictAsUser = Boolean(model || preserveAsUser);
+    if (strictAsUser && (!this.supportsMessageModel || !this.isSidecarRuntime())) {
       throw Object.assign(new Error('当前桌面插件不支持在续聊时指定模型，请升级并重启 Antigravity。'), {
         statusCode: 501, code: 'MESSAGE_MODEL_UNSUPPORTED',
       });
     }
-    const materialized = this.materializeAttachments(conversationId, attachments, metaStore, { keepStagingCopy: Boolean(model) });
-    if (model && materialized.length !== attachments.length) {
+    const materialized = this.materializeAttachments(conversationId, attachments, metaStore, { keepStagingCopy: strictAsUser });
+    if (strictAsUser && materialized.length !== attachments.length) {
       throw Object.assign(new Error('部分附件已过期，请重新上传后发送。'), { statusCode: 409, code: 'ATTACHMENT_EXPIRED' });
     }
     const rawCleanText = String(text || '').trim();
@@ -278,7 +282,7 @@ export class AgentController {
       throw new Error(`未找到可执行的官方 agentapi: ${this.agentApiPath}`);
     }
 
-    if (!model && metaStore && materialized.length > 0) {
+    if (!strictAsUser && metaStore && materialized.length > 0) {
       metaStore.recordMessageAttachments(conversationId, clientMessageId, materialized);
     }
 
@@ -293,7 +297,7 @@ export class AgentController {
     // than a queued SYSTEM_MESSAGE wakeup, without enqueueing a duplicate PreInvocation hook step.
     // Preserve workspace, PLAN/BOOST/GOAL directives, and attachment read hints using the exact
     // canonical tags that `stripUserWrapper` strips cleanly from displayed user bubbles.
-    if ((asUser || model) && this.isSidecarRuntime()) {
+    if ((asUser || strictAsUser) && this.isSidecarRuntime()) {
       const asUserParts = [injectedUserText];
       if (workspacePath) {
         asUserParts.push(`[Workspace: ${workspacePath}]`);
@@ -320,7 +324,7 @@ export class AgentController {
         });
         this.#assertAgentApiStdoutOk(stdout);
         const persistenceWarnings = [];
-        if (model) {
+        if (strictAsUser) {
           // The in-flight row already carries the attachment preview. Bind its permanent
           // message ID only after acceptance so a rejected request cannot claim a retry.
           // Never turn an already-accepted Desktop send into an error if local disk metadata fails (e.g. ENOSPC).
@@ -357,8 +361,8 @@ export class AgentController {
           rawOutput: (stdout || stderr || '').trim(),
         };
       } catch (asUserErr) {
-        // A model-aware send must never fall through to a second, unpinned wakeup.
-        if (model) {
+        // A model-aware or custom-Orchestrator preserveAsUser send must never fall through to a second wakeup.
+        if (strictAsUser) {
           const isTimeout = Boolean(asUserErr.killed || asUserErr.signal || asUserErr.code === 'ETIMEDOUT');
           const diagnostic = [asUserErr.stderr, asUserErr.stdout,
             String(asUserErr.message).startsWith('Command failed:') ? '' : asUserErr.message].join('\n');

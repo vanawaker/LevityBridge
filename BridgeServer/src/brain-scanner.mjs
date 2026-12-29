@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { readImageDimensions } from './image-dimensions.mjs';
 import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
-import { lookupModelInfo } from './model-catalog.mjs';
+import { isOrchestratorExecutorModel, lookupModelInfo, resolveOrchestratorModelInfo } from './model-catalog.mjs';
 import { computeResourceId, isBlockedSecretPath } from './resource-resolver.mjs';
 import { DesktopProjects, findWorkspaceDirectory, isLazyHomeDirectory, workspacePathMetadata } from './workspace-paths.mjs';
 
@@ -141,50 +141,59 @@ const TRANSIENT_RETRY_ERROR_RE = /^API error\s*\(attempt\s+\d+\)/i;
 const INTERNAL_UNRESOLVED_MODEL_KEY_RE = /^(?:models\/)?(?:MODEL_PLACEHOLDER_|MODEL_ALIAS_)/i;
 
 function readProtoVarint(buf, offset) {
-  let result = 0;
-  let shift = 0;
+  let result = 0n;
+  let shift = 0n;
   let pos = offset;
-  while (pos < buf.length) {
+  let bytesRead = 0;
+  while (pos < buf.length && bytesRead < 10) {
     const byte = buf[pos++];
-    result += (byte & 0x7f) * (2 ** shift);
-    if ((byte & 0x80) === 0) return [result, pos];
-    shift += 7;
-    if (shift > 53) return [null, buf.length];
+    bytesRead += 1;
+    result |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      const numVal = result <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(result) : Number.MAX_SAFE_INTEGER;
+      return [numVal, pos];
+    }
+    shift += 7n;
   }
   return [null, buf.length];
 }
 
-function readProtoFields(buf) {
+function readProtoFieldsChecked(buf) {
   const fields = [];
-  if (!buf || buf.length === 0) return fields;
+  if (!buf || buf.length === 0) return { fields, complete: true };
   let pos = 0;
   while (pos < buf.length) {
     const [tag, afterTag] = readProtoVarint(buf, pos);
-    if (tag === null || tag === 0) break;
+    if (tag === null || tag === 0) return { fields, complete: false };
     const fieldNumber = Math.floor(tag / 8);
     const wireType = tag & 7;
+    if (fieldNumber <= 0) return { fields, complete: false };
     pos = afterTag;
     if (wireType === 0) {
       const [val, next] = readProtoVarint(buf, pos);
-      if (val === null) break;
+      if (val === null) return { fields, complete: false };
       fields.push({ fieldNumber, wireType, value: val });
       pos = next;
     } else if (wireType === 2) {
       const [len, next] = readProtoVarint(buf, pos);
-      if (len === null || len < 0 || next + len > buf.length) break;
+      if (len === null || len < 0 || next + len > buf.length) return { fields, complete: false };
       fields.push({ fieldNumber, wireType, value: buf.subarray(next, next + len) });
       pos = next + len;
     } else if (wireType === 1) {
-      if (pos + 8 > buf.length) break;
+      if (pos + 8 > buf.length) return { fields, complete: false };
       pos += 8;
     } else if (wireType === 5) {
-      if (pos + 4 > buf.length) break;
+      if (pos + 4 > buf.length) return { fields, complete: false };
       pos += 4;
     } else {
-      break;
+      return { fields, complete: false };
     }
   }
-  return fields;
+  return { fields, complete: pos === buf.length };
+}
+
+function readProtoFields(buf) {
+  return readProtoFieldsChecked(buf).fields;
 }
 
 function extractTimestampFromMetadataBytes(metaBuf) {
@@ -274,6 +283,100 @@ function extractTailErrorDetailsFromRow(row) {
     isRetryAttempt: allErrorTexts.some((t) => TRANSIENT_RETRY_ERROR_RE.test(t)),
     fromSqliteTail: true,
   };
+}
+
+function extractExecutorMetadataFromRow(row) {
+  if (!row?.data) return null;
+  try {
+    const buf = Buffer.from(row.data);
+    const topRes = readProtoFieldsChecked(buf);
+    if (!topRes.complete) return null;
+    let lastStepIdx = null;
+    let plannerModelName = null;
+    let hasPlanExecute = false;
+    let sawPlannerConfig = false;
+    for (const top of topRes.fields) {
+      if (top.fieldNumber === 3 && top.wireType === 0) {
+        lastStepIdx = top.value;
+      } else if (top.fieldNumber === 10 && top.wireType === 2) {
+        const ccRes = readProtoFieldsChecked(top.value);
+        if (!ccRes.complete) return null;
+        for (const cc of ccRes.fields) {
+          if (cc.fieldNumber === 1 && cc.wireType === 2) {
+            const pcRes = readProtoFieldsChecked(cc.value);
+            if (!pcRes.complete) return null;
+            sawPlannerConfig = true;
+            for (const pc of pcRes.fields) {
+              if (pc.fieldNumber === 28 && pc.wireType === 2) {
+                const modelStr = pc.value.toString('utf8').trim();
+                if (modelStr) plannerModelName = modelStr;
+              } else if (pc.fieldNumber === 60 && pc.wireType === 2) {
+                hasPlanExecute = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!sawPlannerConfig) return null;
+    if (lastStepIdx === null && !plannerModelName && !hasPlanExecute) return null;
+    return {
+      lastStepIdx: lastStepIdx === null ? 0 : lastStepIdx,
+      plannerModelName,
+      hasPlanExecute,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strip comments, quoted strings, and nested `{ ... }` message blocks from proto
+ * text format so top-level boolean checks (`pinned`, `archived`, `plan_execute`)
+ * cannot be spoofed by title text, comments, or nested fields.
+ */
+function stripPbtxtTopLevelNoise(txt) {
+  const src = String(txt || '');
+  let out = '';
+  let i = 0;
+  let nestDepth = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '#') {
+      while (i < src.length && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === '\\' && i + 1 < src.length) {
+          i += 2;
+          continue;
+        }
+        if (src[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (nestDepth === 0) out += '""';
+      continue;
+    }
+    if (ch === '{' || ch === '<') {
+      nestDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}' || ch === '>') {
+      if (nestDepth > 0) nestDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (nestDepth === 0) out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 function extractStepErrorText(step) {
@@ -1124,12 +1227,15 @@ export class BrainScanner {
     this.subagentDescFileCache = new Map();
     this._lastScanCompletedAtMs = 0;
     this.annotationsCache = new Map();
+    this.annPlanExecuteTrack = new Map();
+    this.recentMobileModelSends = new Map();
     this.liveHooks = new Map();
     this._hookSeq = 0;
     this.liveProgress = new Map(); // convId -> { focus, steps, updatedAt, stepIdx }
     this.latestTaskStepsByConv = new Map(); // convId -> TaskStepItem[]
     this.confirmedOverrides = new Map(); // convId -> { title?, pinned?, archived?, setAtMs }
     this.inFlightTools = new Map(); // convId -> { id, name, summary, bypassSandbox, commandLine, askQuestion, startedAt, progressRollback }
+    this.lastAskHookByConv = new Map(); // convId -> { id, prompt, startedAt, hookSeq }
     this.answeredInteractions = new Map(); // convId -> { id, prompt, questionsSig, answerPreview, answeredAtMs }
     this.stepClientIdAliases = new Map(); // convId -> Map<stepIndex, { clientMessageId, attachments, boundAtMs }>
     this.modelCatalogProvider = modelCatalogProvider;
@@ -1391,6 +1497,11 @@ export class BrainScanner {
       modifiedMs: ov.setAtMs,
       pinned: false,
       lastUserViewMs: 0,
+      hasAnnotationFile: false,
+      planExecute: false,
+      planExecuteExplicitFalse: false,
+      planExecuteObservedMtimeMs: 0,
+      annMtimeMs: 0,
     };
     let stillPending = false;
     if (typeof ov.title === 'string') {
@@ -1577,9 +1688,21 @@ export class BrainScanner {
         if (!ann || ann.cacheKey !== annCacheKey) {
           try {
             const txt = readFileSync(item.fPath, 'utf-8');
-            const unquoted = txt.replace(/"(?:\\.|[^"\\])*"/g, '""');
-            const pinned = /\bpinned:\s*true\b/.test(unquoted);
-            const archived = /\barchived:\s*true\b/.test(unquoted);
+            const topLevel = stripPbtxtTopLevelNoise(txt);
+            const pinned = /\bpinned\s*:\s*true\b/.test(topLevel);
+            const archived = /\barchived\s*:\s*true\b/.test(topLevel);
+            const planExecute = /\bplan_execute\s*:\s*true\b/.test(topLevel);
+            const planExecuteExplicitFalse = !planExecute && /\bplan_execute\s*:\s*false\b/.test(topLevel);
+            const mtimeMs = Number(st.mtimeNs) / 1e6;
+            const prevTrack = this.annPlanExecuteTrack.get(item.fPath);
+            let planExecuteObservedMtimeMs = mtimeMs;
+            if (!prevTrack) {
+              this.annPlanExecuteTrack.set(item.fPath, { value: planExecute, observedMtimeMs: mtimeMs });
+            } else if (prevTrack.value !== planExecute) {
+              this.annPlanExecuteTrack.set(item.fPath, { value: planExecute, observedMtimeMs: mtimeMs });
+            } else {
+              planExecuteObservedMtimeMs = prevTrack.observedMtimeMs;
+            }
             const title = parsePbtxtTitle(txt);
             const viewMatch = /last_user_view_time:\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?\s*\}/.exec(txt);
             const lastUserViewMs = viewMatch
@@ -1587,9 +1710,12 @@ export class BrainScanner {
               : 0;
             ann = {
               cacheKey: annCacheKey,
-              mtimeMs: Number(st.mtimeNs) / 1e6,
+              mtimeMs,
               pinned,
               archived,
+              planExecute,
+              planExecuteExplicitFalse,
+              planExecuteObservedMtimeMs,
               title,
               lastUserViewMs,
             };
@@ -1629,9 +1755,19 @@ export class BrainScanner {
         modifiedMs: ann.mtimeMs,
         pinned: false,
         lastUserViewMs: 0,
+        hasAnnotationFile: true,
+        planExecute: false,
+        planExecuteExplicitFalse: false,
+        planExecuteObservedMtimeMs: 0,
+        annMtimeMs: 0,
       };
       existing.pinned = Boolean(ann.pinned);
       existing.archived = Boolean(ann.archived);
+      existing.hasAnnotationFile = true;
+      existing.planExecute = Boolean(ann.planExecute);
+      existing.planExecuteExplicitFalse = Boolean(ann.planExecuteExplicitFalse);
+      existing.planExecuteObservedMtimeMs = ann.planExecuteObservedMtimeMs || 0;
+      existing.annMtimeMs = Math.max(existing.annMtimeMs || 0, ann.mtimeMs || 0);
       // Desktop Antigravity updates `annotations/<id>.pbtxt` atomically upon every rename,
       // often before `conversation_summaries.db` WAL checkpoints flush.
       if (ann.title) {
@@ -1664,6 +1800,7 @@ export class BrainScanner {
     let nextProg = prevProg;
     if (hookName === 'SessionStart') {
       this.inFlightTools.delete(convId);
+      this.lastAskHookByConv.delete(convId);
       this.liveProgress.delete(convId);
       nextProg = { focus: null, steps: null, updatedAt: Date.now(), stepIdx: -1 };
       activity = 'thinking';
@@ -1724,8 +1861,10 @@ export class BrainScanner {
           this.liveProgress.set(convId, nextProg);
         }
       }
+      const inFlightId = toolCall?.id || `pre-${Date.now()}`;
+      const nextHookSeq = this._hookSeq + 1;
       this.inFlightTools.set(convId, {
-        id: toolCall?.id || `pre-${Date.now()}`,
+        id: inFlightId,
         stepIdx: hookStepIdx,
         name: toolName || 'tool',
         summary,
@@ -1734,8 +1873,16 @@ export class BrainScanner {
         askQuestion,
         progressRollback,
         startedAt: Date.now(),
-        hookSeq: this._hookSeq + 1,
+        hookSeq: nextHookSeq,
       });
+      if (askQuestion) {
+        this.lastAskHookByConv.set(convId, {
+          id: inFlightId,
+          prompt: askQuestion.question,
+          startedAt: Date.now(),
+          hookSeq: nextHookSeq,
+        });
+      }
       activity = askQuestion ? 'waiting' : 'working';
       detail = askQuestion
         ? '等待你的确认…'
@@ -1762,6 +1909,9 @@ export class BrainScanner {
         }
       }
       this.inFlightTools.delete(convId);
+      if (toolName === 'ask_question' || prevInFlight?.askQuestion) {
+        this.lastAskHookByConv.delete(convId);
+      }
       activity = 'thinking';
       detail = nextProg.focus || '思考中…';
       stoppedAt = 0;
@@ -1772,6 +1922,7 @@ export class BrainScanner {
       stoppedAt = 0;
     } else if (hookName === 'Stop') {
       this.inFlightTools.delete(convId);
+      this.lastAskHookByConv.delete(convId);
       activity = 'idle';
       detail = '';
       stoppedAt = Date.now();
@@ -1821,6 +1972,29 @@ export class BrainScanner {
       this.metaStore.rememberWorkspace(convId, workspacePaths[0]);
     }
     return entry;
+  }
+
+  recordExplicitMobileModelSend(convId, modelId, { afterStep = -1, sentAtMs = Date.now() } = {}) {
+    if (!convId || !SAFE_CONV_RE.test(convId) || !modelId || typeof modelId !== 'string') return;
+    const clean = modelId.trim();
+    if (!clean) return;
+    const effectiveSentAtMs = typeof sentAtMs === 'number' && Number.isFinite(sentAtMs) ? sentAtMs : Date.now();
+    const prev = this.recentMobileModelSends.get(convId);
+    // Out-of-order concurrent RPC completions must never overwrite a newer explicit selection.
+    if (prev && prev.sentAtMs > effectiveSentAtMs) return;
+    let baseAnnPlanObservedMs = 0;
+    for (const [fPath, track] of this.annPlanExecuteTrack.entries()) {
+      if (basename(fPath) === `${convId}.pbtxt` && track?.observedMtimeMs > baseAnnPlanObservedMs) {
+        baseAnnPlanObservedMs = track.observedMtimeMs;
+      }
+    }
+    this.recentMobileModelSends.set(convId, {
+      modelId: clean,
+      afterStep: typeof afterStep === 'number' && Number.isFinite(afterStep) ? afterStep : -1,
+      sentAtMs: effectiveSentAtMs,
+      baseAnnPlanObservedMs,
+    });
+    this._scanEpoch += 1;
   }
 
   *#historicalWorkspacePaths(desktopProjects) {
@@ -1931,6 +2105,9 @@ export class BrainScanner {
       lastStepType: null,
       detectedModelRaw: null,
       detectedModelMs: 0,
+      turnFirstModelRaw: null,
+      turnFirstModelMs: 0,
+      prevTurnFirstModelRaw: null,
       detectedMode: null,
       activeFocus: null,
       taskSteps: [],
@@ -2087,12 +2264,19 @@ export class BrainScanner {
         state.taskSteps = [];
         state.turnPendingTasks.clear();
         state.turnPendingSubagents.clear();
+        if (state.turnFirstModelRaw) {
+          state.prevTurnFirstModelRaw = state.turnFirstModelRaw;
+        }
+        state.turnFirstModelRaw = null;
+        state.turnFirstModelMs = 0;
         const rawContent = step.content || '';
         const settings = extractSettingsChanges(rawContent);
         if (settings.modelName) {
           state.detectedModelRaw = settings.modelName;
           const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
           if (stepMs > state.detectedModelMs) state.detectedModelMs = stepMs;
+          state.turnFirstModelRaw = settings.modelName;
+          state.turnFirstModelMs = stepMs;
         }
         const desktopAtts = extractDesktopAttachments(step);
         const text = stripUserWrapper(rawContent);
@@ -2155,6 +2339,11 @@ export class BrainScanner {
           state.taskSteps = [];
           state.turnPendingTasks.clear();
           state.turnPendingSubagents.clear();
+          if (state.turnFirstModelRaw) {
+            state.prevTurnFirstModelRaw = state.turnFirstModelRaw;
+          }
+          state.turnFirstModelRaw = null;
+          state.turnFirstModelMs = 0;
           if (mobile.mode) state.detectedMode = mobile.mode;
           if (!state.firstUserText && !mobile.isControlOnly) state.firstUserText = mobile.text;
           state.lastPreviewSource = {
@@ -2216,8 +2405,13 @@ export class BrainScanner {
           state.pendingError = null;
         }
         if (typeof step.model === 'string' && step.model.trim()) {
-          state.detectedModelRaw = step.model.trim();
+          const stepModel = step.model.trim();
           const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+          if (!state.turnFirstModelRaw) {
+            state.turnFirstModelRaw = stepModel;
+            state.turnFirstModelMs = stepMs;
+          }
+          state.detectedModelRaw = stepModel;
           if (stepMs > state.detectedModelMs) state.detectedModelMs = stepMs;
         }
         const rawToolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
@@ -2649,6 +2843,9 @@ export class BrainScanner {
       inferredWorkspace,
       detectedModelRaw: state.detectedModelRaw,
       detectedModelMs: state.detectedModelMs,
+      turnFirstModelRaw: state.turnFirstModelRaw,
+      turnFirstModelMs: state.turnFirstModelMs,
+      prevTurnFirstModelRaw: state.prevTurnFirstModelRaw,
       detectedMode: state.detectedMode,
       activeFocus: state.activeFocus,
       taskSteps: state.taskSteps.slice(),
@@ -2684,6 +2881,9 @@ export class BrainScanner {
       inferredWorkspace: null,
       detectedModelRaw: null,
       detectedModelMs: 0,
+      turnFirstModelRaw: null,
+      turnFirstModelMs: 0,
+      prevTurnFirstModelRaw: null,
       detectedMode: null,
       activeFocus: null,
       taskSteps: [],
@@ -2969,11 +3169,11 @@ export class BrainScanner {
   }
 
   readAuthoritativeStepsState(convId, convDir, inFlight = null) {
-    if (!convDir) return { hasDb: false, waiting: null, tailError: null };
+    if (!convDir) return { hasDb: false, waiting: null, tailError: null, execMeta: null };
     const appDataDir = resolvePath(convDir, '..', '..');
     const dbPath = join(appDataDir, 'conversations', `${convId}.db`);
     const dbStat = statBigIntSafe(dbPath);
-    if (!dbStat) return { hasDb: false, waiting: null, tailError: null };
+    if (!dbStat) return { hasDb: false, waiting: null, tailError: null, execMeta: null };
 
     try {
       const now = Date.now();
@@ -2982,11 +3182,17 @@ export class BrainScanner {
       const inFlightId = inFlight?.id || null;
       const cached = this.convStepsDbCache.get(dbPath);
       if (cached && cached.key === cacheKey && (cached.waiting === null || cached.inFlightId === inFlightId)) {
-        return { hasDb: true, waiting: cached.waiting, tailError: cached.tailError ?? null };
+        return {
+          hasDb: true,
+          waiting: cached.waiting,
+          tailError: cached.tailError ?? null,
+          execMeta: cached.execMeta ?? null,
+        };
       }
 
       let waiting = null;
       let tailError = null;
+      let execMeta = null;
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
         // 1. Authoritative WAITING (status = 9): permission prompt or waiting question
@@ -3049,7 +3255,7 @@ export class BrainScanner {
           }
         }
         if (!waiting && activeQueryFailed) {
-          return { hasDb: false, waiting: null, tailError: null };
+          return { hasDb: false, waiting: null, tailError: null, execMeta: null };
         }
 
         // 3. Fallback for terminal ERROR_MESSAGE rows (step_type = 17) that Desktop failed to
@@ -3070,14 +3276,37 @@ export class BrainScanner {
         } catch {
           // Minimal fixture DBs may omit step_type/metadata/error_details; ignore safely.
         }
+
+        // 4. Latest executor_metadata row reveals whether Antigravity actually ran the latest
+        // turn in Orchestrator (`planExecuteConfig`) mode and which planner model led the turn.
+        try {
+          const emRow = db
+            .prepare(`SELECT idx, data FROM executor_metadata ORDER BY idx DESC LIMIT 1`)
+            .get();
+          if (emRow) {
+            execMeta = extractExecutorMetadataFromRow(emRow);
+          }
+        } catch {
+          // Minimal fixture DBs may omit executor_metadata; ignore safely.
+        }
       } finally {
         db.close();
       }
-      this.convStepsDbCache.set(dbPath, { key: cacheKey, inFlightId, checkedAt: now, waiting, tailError });
-      return { hasDb: true, waiting, tailError };
+      this.convStepsDbCache.set(dbPath, { key: cacheKey, inFlightId, checkedAt: now, waiting, tailError, execMeta });
+      return { hasDb: true, waiting, tailError, execMeta };
     } catch {
-      return { hasDb: false, waiting: null, tailError: null };
+      return { hasDb: false, waiting: null, tailError: null, execMeta: null };
     }
+  }
+
+  readAuthoritativeExecutorMeta(convId, convDir, { includeStepsDb = true } = {}) {
+    if (!convDir) return null;
+    if (includeStepsDb) {
+      return this.readAuthoritativeStepsState(convId, convDir, this.inFlightTools.get(convId) || null).execMeta ?? null;
+    }
+    const appDataDir = resolvePath(convDir, '..', '..');
+    const dbPath = join(appDataDir, 'conversations', `${convId}.db`);
+    return this.convStepsDbCache.get(dbPath)?.execMeta ?? null;
   }
 
   #questionInteractionSignature(interaction) {
@@ -3805,7 +4034,7 @@ export class BrainScanner {
     };
   }
 
-  resolveModelAndMode(convId, parsed) {
+  resolveModelAndMode(convId, parsed, { dbEntry = null, execMeta = null } = {}) {
     const savedMeta = this.metaStore ? this.metaStore.getConversationMeta(convId) : null;
     const hook = this.liveHooks.get(convId);
     const catalog = this.modelCatalogProvider ? this.modelCatalogProvider() : null;
@@ -3842,22 +4071,151 @@ export class BrainScanner {
     const hookModelChangedMs = hook?.modelChangedAt || 0;
     const transcriptModelMs = parsed?.detectedModelMs || 0;
 
+    const latestTurnStep = Math.max(
+      typeof parsed?.lastTriggerStepIndex === 'number' ? parsed.lastTriggerStepIndex : -1,
+      typeof parsed?.lastAssistantStepIndex === 'number' ? parsed.lastAssistantStepIndex : -1
+    );
+    const execLastStep = typeof execMeta?.lastStepIdx === 'number' ? execMeta.lastStepIdx : -1;
+    const execMetaCoversLatestTurn = Boolean(
+      execMeta && (latestTurnStep >= 0 ? execLastStep >= latestTurnStep : execLastStep >= 0)
+    );
+
+    const hasAnnFile = Boolean(dbEntry?.hasAnnotationFile);
+    const annPlanExecute = Boolean(dbEntry?.planExecute);
+    const annExplicitFalse = Boolean(dbEntry?.planExecuteExplicitFalse);
+    const annPlanObservedMs = dbEntry?.planExecuteObservedMtimeMs || dbEntry?.annMtimeMs || 0;
+    const parsedMtimeMs = parsed?.mtimeMs || 0;
+
+    // If Levity itself just explicitly sent `--as-user --model=<modelId>` via user override,
+    // hold that authoritative model until `executor_metadata` lands past `afterStep` (or until
+    // a transcript assistant step lands when no conversation SQLite DB exists, or Desktop
+    // explicitly toggles `plan_execute` afterward), so a rapid follow-up cannot bounce back.
+    const mobileSwitch = this.recentMobileModelSends.get(convId);
+    if (mobileSwitch) {
+      const hasConvExecDb = Boolean(execMeta);
+      const turnAdvanced = hasConvExecDb
+        ? Boolean(execMetaCoversLatestTurn && execLastStep > mobileSwitch.afterStep)
+        : Boolean(typeof parsed?.lastAssistantStepIndex === 'number' && parsed.lastAssistantStepIndex > mobileSwitch.afterStep);
+      const desktopToggledAfterSend =
+        annPlanObservedMs > Math.max(mobileSwitch.sentAtMs, mobileSwitch.baseAnnPlanObservedMs || 0);
+      const expired = Date.now() - mobileSwitch.sentAtMs > 60_000;
+      if (turnAdvanced || desktopToggledAfterSend || expired) {
+        this.recentMobileModelSends.delete(convId);
+      } else {
+        const switchedInfo = resolveLive(mobileSwitch.modelId);
+        if (switchedInfo) {
+          return {
+            detectedModelId: switchedInfo.id || null,
+            currentModelId: switchedInfo.id || null,
+            currentModelDisplay: switchedInfo.displayName || null,
+            currentModelShort: switchedInfo.shortLabel || null,
+            isCustomOrchestrator: false,
+            orchestratorPlannerModelId: switchedInfo.id || null,
+            sessionMode: savedMeta?.sessionMode || parsed.detectedMode || 'agent',
+          };
+        }
+      }
+    }
+
     // Pick the single authoritative signal FIRST, then resolve strictly.
     // An unresolved newer placeholder/alias must never fall back to an older model signal.
+    let hookSwitchedAfterTranscript = false;
     let authoritativeRaw = null;
     if (hookRaw && transcriptRaw) {
-      const hookSwitchedAfterTranscript =
+      hookSwitchedAfterTranscript =
         hookRaw !== transcriptRaw &&
         hookModelChangedMs > 0 &&
         transcriptModelMs > 0 &&
         hookModelChangedMs > transcriptModelMs + 2000;
       authoritativeRaw = hookSwitchedAfterTranscript ? hookRaw : transcriptRaw;
     } else {
-      authoritativeRaw = transcriptRaw || hookRaw || null;
+      authoritativeRaw =
+        transcriptRaw ||
+        hookRaw ||
+        (execMetaCoversLatestTurn && execMeta?.plannerModelName ? normalizeRawModelKey(execMeta.plannerModelName) : null) ||
+        null;
     }
 
-    const detectedInfo = authoritativeRaw ? resolveLive(authoritativeRaw) : null;
+    const rawDetectedInfo = authoritativeRaw ? resolveLive(authoritativeRaw) : null;
     const hasDetectedModelSignal = Boolean(authoritativeRaw);
+
+    // Antigravity Orchestrator (`plan_execute: true`) logs the underlying planner/executor model
+    // in `transcript.jsonl` (`step.model`) rather than `gemini-pro-orchestrator*`. Reconcile with
+    // `annotations/<id>.pbtxt` (`plan_execute`) and the latest `executor_metadata` row.
+    // `annPlanObservedMs` only advances when `plan_execute` actually flips (never on pure title/view edits).
+    const annPlanNewerThanTranscript = Boolean(
+      annPlanObservedMs > 0 && (parsedMtimeMs === 0 || annPlanObservedMs >= parsedMtimeMs)
+    );
+
+    let isOrchestratorActive = false;
+    if (execMetaCoversLatestTurn) {
+      if (execMeta.hasPlanExecute) {
+        // Turn ran in Orchestrator; respect a Desktop toggle OFF (`plan_execute:false`
+        // or removing `plan_execute:true`) ONLY when that annotation change occurred at or
+        // after the completed turn, never letting an older stale `false` override a newer turn.
+        const desktopTurnedOff =
+          hasAnnFile && !annPlanExecute && annPlanNewerThanTranscript;
+        isOrchestratorActive = !desktopTurnedOff;
+      } else {
+        // Turn ran without Orchestrator; only promote if `plan_execute:true` was set/observed
+        // at or after the last transcript mtime (a pure rename/view with stale `true` will not bump it).
+        isOrchestratorActive = Boolean(annPlanExecute && annPlanNewerThanTranscript);
+      }
+    } else if (annPlanExecute) {
+      // Turn is in-flight or conversations/<id>.db executor_metadata isn't present.
+      isOrchestratorActive = true;
+    }
+
+    let detectedInfo = rawDetectedInfo;
+    if (isOrchestratorActive && rawDetectedInfo && rawDetectedInfo.familyId !== 'orchestrator') {
+      const rawIsExecutor = isOrchestratorExecutorModel(rawDetectedInfo);
+      let plannerInfo = rawDetectedInfo;
+      let plannerConfirmed = !rawIsExecutor;
+      let plannerFailedClosed = false;
+
+      if (
+        execMetaCoversLatestTurn &&
+        execMeta.hasPlanExecute &&
+        execMeta.plannerModelName &&
+        (!hookSwitchedAfterTranscript || rawIsExecutor)
+      ) {
+        const execPlanner = resolveLive(execMeta.plannerModelName);
+        if (!execPlanner) {
+          // Authoritative planner in executor_metadata is an unresolved/retired placeholder: fail closed.
+          plannerFailedClosed = true;
+        } else {
+          // Authoritative `executor_metadata` explicitly names the planner (even if it is
+          // a fast/custom model such as Sonnet or Helium in a custom Orchestrator setup).
+          plannerInfo = execPlanner;
+          plannerConfirmed = true;
+        }
+      } else if (rawIsExecutor) {
+        const seenCandidates = new Set([normalizeRawModelKey(authoritativeRaw)]);
+        for (const rawCand of [parsed?.turnFirstModelRaw, parsed?.prevTurnFirstModelRaw]) {
+          const cand = normalizeRawModelKey(rawCand);
+          if (!cand || seenCandidates.has(cand)) continue;
+          seenCandidates.add(cand);
+          const candidateInfo = resolveLive(cand);
+          if (!candidateInfo) {
+            plannerFailedClosed = true;
+            break;
+          }
+          if (!isOrchestratorExecutorModel(candidateInfo)) {
+            plannerInfo = candidateInfo;
+            plannerConfirmed = true;
+            break;
+          }
+        }
+      }
+
+      if (plannerFailedClosed) {
+        detectedInfo = null;
+      } else {
+        detectedInfo =
+          resolveOrchestratorModelInfo(plannerInfo, dynamicFamilies, { allowCustomPlanner: plannerConfirmed }) ||
+          rawDetectedInfo;
+      }
+    }
 
     // Always prioritize Desktop's real running model (even if unresolved/retired) over stale local preferences;
     // fall back to savedMeta.desiredModel ONLY when a newly created session has not yet observed any model.
@@ -3870,6 +4228,8 @@ export class BrainScanner {
       currentModelId: effective?.id || null,
       currentModelDisplay: effective?.displayName || null,
       currentModelShort: effective?.shortLabel || null,
+      isCustomOrchestrator: Boolean(effective?.isCustomOrchestrator),
+      orchestratorPlannerModelId: effective?.orchestratorPlannerModelId || null,
       sessionMode: savedMeta?.sessionMode || parsed.detectedMode || 'agent',
     };
   }
@@ -4037,7 +4397,8 @@ export class BrainScanner {
       const updatedAt = effectiveParsed.lastTimestamp && updatedMs === effectiveParsed.mtimeMs
         ? effectiveParsed.lastTimestamp
         : new Date(updatedMs).toISOString();
-      const modelAndMode = this.resolveModelAndMode(c.id, effectiveParsed);
+      const execMeta = this.readAuthoritativeExecutorMeta(c.id, c.convDir, { includeStepsDb });
+      const modelAndMode = this.resolveModelAndMode(c.id, effectiveParsed, { dbEntry, execMeta });
       const progress = this.resolveActiveProgress(c.id, effectiveParsed, runStatus);
       const effectiveActivityDetail =
         runStatus.activity === 'waiting'
@@ -4340,7 +4701,8 @@ export class BrainScanner {
         rawPendingInteraction,
         { convDir, includeStepsDb: true }
       );
-      const modelAndMode = this.resolveModelAndMode(convId, parsed);
+      const execMeta = this.readAuthoritativeExecutorMeta(convId, convDir, { includeStepsDb: true });
+      const modelAndMode = this.resolveModelAndMode(convId, parsed, { dbEntry, execMeta });
       const progress = this.resolveActiveProgress(convId, parsed, runStatus);
       const baseActivityDetail =
         runStatus.activity === 'waiting'
@@ -4617,6 +4979,8 @@ export class BrainScanner {
         currentModelId: modelAndMode.currentModelId,
         currentModelDisplay: modelAndMode.currentModelDisplay,
         currentModelShort: modelAndMode.currentModelShort,
+        isCustomOrchestrator: modelAndMode.isCustomOrchestrator,
+        orchestratorPlannerModelId: modelAndMode.orchestratorPlannerModelId,
         sessionMode: modelAndMode.sessionMode,
         pendingInteraction,
         items,

@@ -16,6 +16,7 @@ import { BrainScanner, isSilentReplyText, parseAskQuestionArgs, sanitizeAssistan
 import { BridgeServer, discoverNetworkAddresses, formatConversationAlertTitle, isTailscaleCgnatIPv4 } from '../src/bridge-server.mjs';
 import { BridgeUpdater, compareSemver, isTrustedOriginUrl } from '../src/bridge-updater.mjs';
 import { ConversationService, ConversationServiceError } from '../src/conversation-service.mjs';
+import { buildAskQuestionEntries, InteractionService, InteractionServiceError } from '../src/interaction-service.mjs';
 import { MetaStore } from '../src/meta-store.mjs';
 import { parseDynamicModelCatalog } from '../src/model-catalog.mjs';
 import { generateQrSvg } from '../src/qr-svg.mjs';
@@ -204,11 +205,17 @@ test('Workspace APIs browse arbitrary folders, persist favorites and advertise t
     assert.equal(rejected.headers.get('cache-control'), 'no-store');
     assert.equal((await rejected.json()).code, 'UNAUTHORIZED');
   }
+  const expectedCaps = [
+    'inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search',
+    'conversation_management', 'etag_304', 'delta_sync', 'resources', 'swarm_board', 'ws_compact',
+    'upload_idempotency', 'message_idempotency',
+    ...(bridge.interactionService?.isAvailable?.() ? ['native_ask_question'] : []),
+  ];
   const health = await request('health');
-  assert.deepEqual(health.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search', 'conversation_management', 'etag_304', 'delta_sync', 'resources', 'swarm_board', 'ws_compact', 'upload_idempotency', 'message_idempotency']);
+  assert.deepEqual(health.capabilities, expectedCaps);
   const boot = await request('bootstrap');
   assert.equal(boot.capabilities.workspaceBrowser, true);
-  assert.deepEqual(boot.server.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search', 'conversation_management', 'etag_304', 'delta_sync', 'resources', 'swarm_board', 'ws_compact', 'upload_idempotency', 'message_idempotency']);
+  assert.deepEqual(boot.server.capabilities, expectedCaps);
   assert.ok(boot.knownProjects.some(({ desktopProjectId }) => desktopProjectId === 'alt'));
 
   const saved = await favorite('add', symlink);
@@ -3126,7 +3133,12 @@ test('Bridge update HTTP routes authenticate, advertise the handshake, and sched
   const boot = await fetch(`${base}/api/v1/bootstrap`, { headers }).then(res => res.json());
   assert.equal(boot.server.version, '1.1.0');
   assert.equal(boot.server.protocolVersion, 2);
-  assert.deepEqual(boot.server.capabilities, ['inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search', 'conversation_management', 'etag_304', 'delta_sync', 'resources', 'swarm_board', 'ws_compact', 'upload_idempotency', 'message_idempotency']);
+  assert.deepEqual(boot.server.capabilities, [
+    'inline_images', 'bridge_update_check', 'self_update', 'workspace_browser', 'message_search',
+    'conversation_management', 'etag_304', 'delta_sync', 'resources', 'swarm_board', 'ws_compact',
+    'upload_idempotency', 'message_idempotency',
+    ...(bridge.interactionService?.isAvailable?.() ? ['native_ask_question'] : []),
+  ]);
   assert.equal(boot.server.updateInfo.canSelfUpdate, true);
   assert.equal(bridge.getPairingInfo().version, '1.1.0');
   const postUpdate = () => fetch(`${base}/api/v1/bridge/update`, { method: 'POST', headers });
@@ -10307,4 +10319,1414 @@ test('Conversation notifications use the session title directly instead of a red
   assert.equal(sentPayloads[4].payload.kind, 'action_required');
   assert.equal(sentPayloads[4].payload.aps.alert.title, '归档巡检任务 · 等待你的确认');
   assert.equal(sentPayloads[4].payload.aps.alert.subtitle, undefined);
+});
+
+test('Orchestrator mode (plan_execute + executor_metadata): detects preset & custom Orchestrator, resists Helium offload, and preserves Orchestrator on mobile send', async (t) => {
+  const prevLsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevLsCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  t.after(() => {
+    if (prevLsAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLsAddr;
+    if (prevLsCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevLsCsrf;
+  });
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'levity-orch-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const appData = join(sandbox, 'antigravity');
+  const convId = 'b1234567-1234-4abc-9def-1234567890ab';
+  const convDir = join(appData, 'brain', convId);
+  const logDir = join(convDir, '.system_generated', 'logs');
+  const annDir = join(appData, 'annotations');
+  const convsDbDir = join(appData, 'conversations');
+  mkdirSync(logDir, { recursive: true });
+  mkdirSync(annDir, { recursive: true });
+  mkdirSync(convsDbDir, { recursive: true });
+
+  const encodeVarint = (n) => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n));
+      v >>= 7n;
+    }
+    out.push(Number(v & 0x7fn));
+    return Buffer.from(out);
+  };
+  const pbVarint = (fieldNum, val) => Buffer.concat([encodeVarint(fieldNum * 8), encodeVarint(val)]);
+  const pbBytes = (fieldNum, buf) => {
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), 'utf8');
+    return Buffer.concat([encodeVarint(fieldNum * 8 + 2), encodeVarint(b.length), b]);
+  };
+  const makeExecutorMetadataBlob = ({
+    lastStepIdx,
+    plannerModelName,
+    hasPlanExecute,
+    emptyPlanExecute = false,
+    include64BitVarint = false,
+  }) => {
+    const pcParts = [];
+    if (include64BitVarint) {
+      // 9-byte 64-bit varint in an unrelated plannerConfig field (field 99) before field 60
+      pcParts.push(pbVarint(99, 0x0102030405060708n));
+    }
+    if (plannerModelName) pcParts.push(pbBytes(28, plannerModelName));
+    if (hasPlanExecute) pcParts.push(pbBytes(60, emptyPlanExecute ? Buffer.alloc(0) : pbVarint(1, 1559)));
+    const cc = pbBytes(1, Buffer.concat(pcParts));
+    return Buffer.concat([pbVarint(3, lastStepIdx), pbBytes(10, cc)]);
+  };
+
+  const tPath = join(logDir, 'transcript.jsonl');
+  const annPath = join(annDir, `${convId}.pbtxt`);
+  const convDbPath = join(convsDbDir, `${convId}.db`);
+
+  const writeTranscript = (steps) => {
+    writeFileSync(tPath, `${steps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf-8');
+  };
+  const writeConvDb = (execRows) => {
+    const db = new DatabaseSync(convDbPath);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, permissions BLOB, step_payload BLOB, metadata BLOB, error_details BLOB);
+      CREATE TABLE IF NOT EXISTS executor_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+      DELETE FROM executor_metadata;
+    `);
+    const ins = db.prepare('INSERT INTO executor_metadata (idx, data, size) VALUES (?, ?, 0)');
+    for (const row of execRows) {
+      ins.run(row.idx, Buffer.isBuffer(row.raw) ? row.raw : makeExecutorMetadataBlob(row));
+    }
+    db.close();
+  };
+
+  const liveConfigs = [
+    { label: 'Gemini Neon (XHigh)', modelId: 'gemini-4-neon-xhigh', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M535' } },
+    { label: 'Gemini Carbon (Low)', modelId: 'gemini-4-carbon-low', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M438' } },
+    { label: 'Gemini Carbon (High)', modelId: 'gemini-4-carbon-high', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M427' } },
+    { label: 'Gemini Helium (XHigh)', modelId: 'gemini-helium-xhigh', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M559' } },
+    { label: 'Orchestrator (Neon)', modelId: 'gemini-pro-orchestrator-neon', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M537' }, tagTitle: 'New' },
+    { label: 'Orchestrator (Carbon)', modelId: 'gemini-pro-orchestrator', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M667' }, tagTitle: 'New' },
+    { label: 'Claude Opus 5.5 (High)', modelId: 'claude-opus-5-5-high', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M402' } },
+  ];
+  let activeConfigs = [...liveConfigs];
+  let fetchCalls = 0;
+
+  const metaStore = new MetaStore({ stateDir: join(sandbox, 'state') });
+  metaStore.setLsEndpoint({ address: 'http://127.0.0.1:19999', csrf: 'test-csrf' });
+  const quotaMonitor = new QuotaMonitor({
+    metaStore,
+    fetchFn: async () => {
+      fetchCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ userStatus: { cascadeModelConfigData: { clientModelConfigs: activeConfigs } } }),
+      };
+    },
+  });
+  await quotaMonitor.readMessageModelIds();
+  assert.ok(fetchCalls > 0, 'Test must use isolated mock QuotaMonitor endpoint rather than host env');
+
+  const sentCalls = [];
+  let customExecImpl = async () => ({ stdout: '{"ok":true}', stderr: '' });
+  const controller = new AgentController({
+    agentApiPath: 'mock-agentapi',
+    sidecarRuntime: true,
+    brainDirsProvider: () => [appData],
+    execFn: async (_bin, args) => {
+      if (args[1] === '--help') {
+        return { stdout: 'Usage: send-message [--as-user [--model=<flash_lite|flash|pro|model_id>]]' };
+      }
+      if (args[0] === 'get-conversation-metadata') return { stdout: '{}' };
+      sentCalls.push(args);
+      return customExecImpl(args);
+    },
+  });
+  assert.equal(await controller.detectMessageModelSupport(), true);
+
+  const scanner = new BrainScanner({
+    appDataDirs: [appData],
+    metaStore,
+    modelCatalogProvider: () => quotaMonitor.getModelCatalog(),
+  });
+  const bridge = new BridgeServer({
+    port: 0,
+    host: '127.0.0.1',
+    metaStore,
+    brainScanner: scanner,
+    agentController: controller,
+    quotaMonitor,
+    pollIntervalMs: 60_000,
+  });
+  await bridge.start();
+  t.after(() => bridge.stop());
+
+  const base = `http://127.0.0.1:${bridge.getBoundPort()}/api/v1`;
+  const headers = {
+    Authorization: `Bearer ${metaStore.getToken()}`,
+    'Content-Type': 'application/json',
+    'X-Levity-Capabilities': 'message_model_ui',
+  };
+
+  // 1. Quoted titles (single/double), `#` comments, and nested `{}` / `<>` blocks must NOT spoof `plan_execute:true`.
+  writeFileSync(
+    annPath,
+    [
+      'title: "plan_execute:true"',
+      "note: 'plan_execute:true'",
+      '# plan_execute:true',
+      'nested_brace: { plan_execute: true }',
+      'nested_angle: < plan_execute: true >',
+      'marked_as_unread: false',
+    ].join('\n') + '\n',
+    'utf-8'
+  );
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T04:21:20Z', content: '查一下代码' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T04:21:25Z', content: '看完了。' },
+  ]);
+  writeConvDb([{ idx: 0, lastStepIdx: 1, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: false }]);
+  let det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-4-carbon-high');
+  assert.equal(det.currentModelShort, 'Carbon · High');
+
+  // 2. Desktop switches to Orchestrator (Carbon) with whitespace around `:` + 9-byte 64-bit varint + empty field 60.
+  writeFileSync(annPath, 'title:"组队轨迹"\nmarked_as_unread:false\nplan_execute : true\n', 'utf-8');
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T04:21:20Z', content: '查一下代码' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: '2026-12-29T04:21:25Z', content: '看完了。' },
+    { step_index: 2, type: 'USER_INPUT', created_at: '2026-12-29T04:30:13Z', content: '切 Orchestrator Carbon 继续' },
+    { step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T04:30:20Z', content: '已规划完成。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 1, plannerModelName: 'gemini-4-neon-xhigh', hasPlanExecute: false },
+    { idx: 1, lastStepIdx: 3, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, emptyPlanExecute: true, include64BitVarint: true },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator');
+  assert.equal(det.currentModelDisplay, 'Orchestrator (Carbon)');
+  assert.equal(det.currentModelShort, 'Orch · Carbon');
+  const scan = await scanner.scanAll();
+  const sum = scan.workspaces.flatMap((w) => w.conversations).find((c) => c.id === convId);
+  assert.equal(sum?.currentModelId, 'gemini-pro-orchestrator');
+  assert.equal(sum?.currentModelShort, 'Orch · Carbon');
+
+  // Sending from Levity WITHOUT explicit override MUST pin `gemini-pro-orchestrator`, never plain Carbon!
+  const sendOrch = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-carbon-1', text: '继续推进' }),
+  });
+  assert.equal(sendOrch.status, 200);
+  assert.equal(sentCalls.at(-1)[2], '--model=gemini-pro-orchestrator');
+
+  // 2b. Desktop toggles Orchestrator OFF (`plan_execute:false`) after a completed Orchestrator turn:
+  //     must immediately revert to plain Carbon so mobile does NOT force Orchestrator back ON!
+  const nowSec = Math.floor(Date.now() / 1000) + 5;
+  writeFileSync(annPath, 'title:"组队轨迹"\nmarked_as_unread:false\nplan_execute:false\n', 'utf-8');
+  utimesSync(annPath, nowSec, nowSec);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-4-carbon-high');
+  assert.equal(det.currentModelShort, 'Carbon · High');
+  const sendAfterOff = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-off-1', text: '桌面已关闭编排' }),
+  });
+  assert.equal(sendAfterOff.status, 200);
+  assert.equal(sentCalls.at(-1)[2], '--model=gemini-4-carbon-high');
+
+  // 2c. Rapid second mobile send after explicit mobile switch (`gemini-4-neon-xhigh`) BEFORE
+  //     executor_metadata updates must hold `gemini-4-neon-xhigh` and NOT bounce back!
+  const sendSwitchNeon = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-switch-neon-1', text: '切到 Neon', model: 'gemini-4-neon-xhigh' }),
+  });
+  assert.equal(sendSwitchNeon.status, 200);
+  assert.equal(sentCalls.at(-1)[2], '--model=gemini-4-neon-xhigh');
+  const sendRapidFollowUp = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-switch-neon-2', text: '紧接着第二条' }),
+  });
+  assert.equal(sendRapidFollowUp.status, 200);
+  assert.equal(sentCalls.at(-1)[2], '--model=gemini-4-neon-xhigh');
+
+  // 3. In-flight Orchestrator turn offloads a step to Helium executor (`gemini-helium-xhigh`)
+  //    before new executor_metadata lands -> must stay `Orch · Carbon` via turnFirstModelRaw!
+  //    Also verify truncated executor_metadata never overrides valid annotations `plan_execute:true`.
+  writeFileSync(annPath, 'title:"组队轨迹"\nmarked_as_unread:false\nplan_execute:true\n', 'utf-8');
+  utimesSync(annPath, nowSec + 10, nowSec + 10);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T04:21:20Z', content: '查一下代码' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: '2026-12-29T04:21:25Z', content: '看完了。' },
+    { step_index: 2, type: 'USER_INPUT', created_at: '2026-12-29T04:30:13Z', content: '新回合' },
+    { step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T04:30:20Z', content: '' },
+    { step_index: 4, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T04:30:25Z', content: '小模型执行完搜索。' },
+  ]);
+  const truncatedBlob = makeExecutorMetadataBlob({ lastStepIdx: 4, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true }).subarray(0, 12);
+  writeConvDb([{ idx: 0, raw: truncatedBlob }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator', 'Helium offload and truncated protobuf must not overwrite Orchestrator planner');
+  assert.equal(det.currentModelShort, 'Orch · Carbon');
+
+  // 3b. Executor hook (>2s newer than transcript) or executor-only turn must NEVER masquerade as custom planner.
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreInvocation', modelName: 'gemini-4-carbon-high' });
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'gemini-helium-xhigh', toolName: 'run_command' });
+  const liveHook = scanner.liveHooks.get(convId);
+  if (liveHook) liveHook.modelChangedAt = Date.parse('2026-12-29T04:35:00Z');
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator', 'Executor hook must resolve back to turn planner rather than Helium');
+  scanner.liveHooks.delete(convId);
+
+  // 3c. Authoritative planner in executor_metadata is an unresolved placeholder while transcript ends with Helium -> MUST fail closed!
+  writeConvDb([{ idx: 0, lastStepIdx: 4, plannerModelName: 'MODEL_PLACEHOLDER_M999', hasPlanExecute: true }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Unresolved authoritative planner must fail closed even if Helium ran last');
+  assert.equal(det.isCustomOrchestrator, false);
+
+  // 4. Completed non-Orchestrator turn overrides stale `plan_execute:true` in older annotations.pbtxt,
+  //    AND renaming the session afterwards (leaving stale `plan_execute:true` untouched) must NOT resurrect Orchestrator!
+  const oldAnnSec = Math.floor((Date.now() - 120_000) / 1000);
+  writeFileSync(annPath, 'title:"旧标题"\nmarked_as_unread:false\nplan_execute:true\n', 'utf-8');
+  utimesSync(annPath, oldAnnSec, oldAnnSec);
+  scanner.annPlanExecuteTrack.delete(annPath);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T04:50:00Z', content: '切回普通 Neon' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: '2026-12-29T04:50:05Z', content: '已切回普通模式。' },
+  ]);
+  writeConvDb([{ idx: 0, lastStepIdx: 1, plannerModelName: 'gemini-4-neon-xhigh', hasPlanExecute: false }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-4-neon-xhigh');
+  assert.equal(det.currentModelShort, 'Neon · XHigh');
+  // Pure rename on Desktop keeps stale `plan_execute:true` unchanged -> must stay non-Orchestrator!
+  writeFileSync(annPath, 'title:"重命名后的标题"\nmarked_as_unread:false\nplan_execute:true\n', 'utf-8');
+  utimesSync(annPath, nowSec + 20, nowSec + 20);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-4-neon-xhigh', 'Pure rename must NOT resurrect stale plan_execute:true');
+
+  // 5. Custom Desktop Orchestrator (Claude Opus 5.5 planner, or custom Carbon Low effort):
+  //    displays Orchestrator label, strips private fields, preserves `--as-user` without `--model=`,
+  //    enforces P0 stagedPath rejection, transactional attachments, and 504 ambiguous error handling!
+  writeFileSync(annPath, 'title:"自定义编排"\nmarked_as_unread:false\nplan_execute:false\n', 'utf-8');
+  await scanner.getConversationDetail(convId);
+  writeFileSync(annPath, 'title:"自定义编排"\nmarked_as_unread:false\nplan_execute:true\n', 'utf-8');
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T04:55:00Z', content: '用 Carbon Low 编排' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-low', created_at: '2026-12-29T04:55:05Z', content: '收到。' },
+  ]);
+  writeConvDb([{ idx: 0, lastStepIdx: 1, plannerModelName: 'gemini-4-carbon-low', hasPlanExecute: true }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Custom Carbon Low effort must NOT silently upgrade to Carbon High preset');
+  assert.equal(det.currentModelDisplay, 'Orchestrator · Carbon (Low)');
+  assert.equal(det.isCustomOrchestrator, true);
+
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T04:55:00Z', content: '用 Opus 当主模型编排' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-29T04:55:05Z', content: '收到。' },
+  ]);
+  writeConvDb([{ idx: 0, lastStepIdx: 1, plannerModelName: 'claude-opus-5-5-high', hasPlanExecute: true }]);
+  const detailHttp = await fetch(`${base}/conversations/${convId}`, { headers });
+  const detailJson = await detailHttp.json();
+  assert.equal(detailJson.detail.currentModelId, null);
+  assert.equal(detailJson.detail.currentModelDisplay, 'Orchestrator · Opus 5.5 (High)');
+  assert.equal(detailJson.detail.currentModelShort, 'Orch · Opus 5.5');
+  assert.equal('isCustomOrchestrator' in detailJson.detail, false);
+  assert.equal('orchestratorPlannerModelId' in detailJson.detail, false);
+
+  // P0: Client-supplied untrusted `stagedPath` must be rejected and NEVER deleted!
+  const victimPath = join(sandbox, 'do-not-delete.txt');
+  writeFileSync(victimPath, 'precious-host-file', 'utf-8');
+  const spoofAttRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      clientMessageId: 'orch-spoof-att',
+      text: '伪造路径',
+      attachments: [{ id: 'fake-id', stagedPath: victimPath, fileName: 'do-not-delete.txt' }],
+    }),
+  });
+  assert.equal(spoofAttRes.status, 409);
+  assert.equal((await spoofAttRes.json()).code, 'ATTACHMENT_EXPIRED');
+  assert.equal(readFileSync(victimPath, 'utf-8'), 'precious-host-file', 'Untrusted stagedPath must NEVER be unlinked');
+
+  // P1 #1 & #4: Real staged attachment under preserveAsUser keeps staging copy on 504 ambiguous failure,
+  //             does NOT fall back to hook wakeup, and consumes staging copy only after 200 acceptance.
+  const upRes = await fetch(`${base}/uploads`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${metaStore.getToken()}`,
+      'x-file-name': 'note.txt',
+      'x-conversation-id': convId,
+      'x-mime-type': 'text/plain',
+    },
+    body: 'hello-orch',
+  });
+  const { uploadId } = await upRes.json();
+  assert.ok(uploadId);
+
+  customExecImpl = async () => {
+    throw Object.assign(new Error('transport dropped'), { stderr: '--as-user can only be used by a sidecar' });
+  };
+  const failCustom = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-custom-fail', text: '会失败的发送', attachments: [uploadId] }),
+  });
+  assert.equal(failCustom.status, 504, 'preserveAsUser failure must classify as 504 SEND_OUTCOME_AMBIGUOUS and never fall back');
+  assert.equal((await failCustom.json()).code, 'SEND_OUTCOME_AMBIGUOUS');
+  assert.deepEqual(metaStore.peekHookInjections(convId), [], 'preserveAsUser must never enqueue legacy hook wakeup');
+  assert.ok(metaStore.getStagedUpload(uploadId), 'Staged upload must stay intact after failed send');
+  // Retry with same text/attachment under new clientMessageId (even switching `{id}` <-> string form) is blocked by uncertainSends!
+  const dupRetry = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-custom-fail-retry', text: '会失败的发送', attachments: [{ id: uploadId }] }),
+  });
+  assert.equal(dupRetry.status, 409);
+  assert.equal((await dupRetry.json()).code, 'RECENT_SEND_UNCONFIRMED');
+
+  customExecImpl = async () => ({ stdout: '{"ok":true}', stderr: '' });
+  const sendCustom = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-custom-ok', text: '保持自定义编排继续', attachments: [uploadId] }),
+  });
+  assert.equal(sendCustom.status, 200);
+  const customArgs = sentCalls.at(-1);
+  assert.deepEqual(customArgs.slice(0, 3), ['send-message', '--as-user', convId], 'Custom Orchestrator must omit --model to inherit Desktop natively');
+  assert.equal(metaStore.getStagedUpload(uploadId), null, 'Staged upload must be consumed after 200 acceptance');
+
+  // Removing the Orchestrator family from live catalog must fail closed (409) even if Opus itself remains available!
+  activeConfigs = liveConfigs.filter((c) => !c.modelId.startsWith('gemini-pro-orchestrator'));
+  const sendNoOrchPlan = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-no-plan', text: '无编排权限套餐' }),
+  });
+  assert.equal(sendNoOrchPlan.status, 409);
+  assert.equal((await sendNoOrchPlan.json()).code, 'MESSAGE_MODEL_UNAVAILABLE');
+
+  // Restoring Orchestrator family but retiring Claude Opus 5.5 must still fail closed (409).
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'claude-opus-5-5-high');
+  const sendRetiredCustom = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-custom-retired', text: '底层主模型已下线' }),
+  });
+  assert.equal(sendRetiredCustom.status, 409);
+  assert.equal((await sendRetiredCustom.json()).code, 'MESSAGE_MODEL_UNAVAILABLE');
+
+  // Explicit override to Orchestrator (Neon) recovers cleanly.
+  const sendRecover = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-custom-recover', text: '切到 Orch Neon', model: 'gemini-pro-orchestrator-neon' }),
+  });
+  assert.equal(sendRecover.status, 200);
+  assert.equal(sentCalls.at(-1)[2], '--model=gemini-pro-orchestrator-neon');
+
+  // 6. Transcript without step.model falls back cleanly to executor_metadata plannerModelName,
+  //    and unresolved internal placeholder + plan_execute:true STILL fails closed!
+  scanner.recentMobileModelSends.delete(convId);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T04:58:00Z', content: '无 step.model' },
+  ]);
+  writeConvDb([{ idx: 0, lastStepIdx: 0, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator');
+
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T05:00:00Z', content: '未知占位符' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'MODEL_PLACEHOLDER_M999', created_at: '2026-12-29T05:00:05Z', content: '占位符测试。' },
+  ]);
+  writeConvDb([{ idx: 0, lastStepIdx: 1, plannerModelName: 'MODEL_PLACEHOLDER_M999', hasPlanExecute: true }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null);
+  assert.equal(det.currentModelDisplay, null);
+
+  // 7. Round-2 regressions:
+  // (a) Older stale `plan_execute:false` in annotations must NOT suppress a NEWER completed Orchestrator turn!
+  const staleOffSec = Math.floor((Date.now() - 180_000) / 1000);
+  writeFileSync(annPath, 'title:"旧关闭"\nplan_execute:false\n', 'utf-8');
+  utimesSync(annPath, staleOffSec, staleOffSec);
+  scanner.annPlanExecuteTrack.delete(annPath);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T05:05:00Z', content: '手机切到 Orch Neon' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: '2026-12-29T05:05:05Z', content: '编排完成。' },
+  ]);
+  writeConvDb([{ idx: 0, lastStepIdx: 1, plannerModelName: 'gemini-4-neon-xhigh', hasPlanExecute: true }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator-neon', 'Older stale plan_execute:false must not override newer completed Orchestrator turn');
+
+  // (b) Explicit authoritative executor_metadata naming Helium as planner MUST NOT be arbitrarily blocked (anti-castration)!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T05:06:00Z', content: '自定义 Helium 主模型编排' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T05:06:05Z', content: '完成。' },
+  ]);
+  writeConvDb([{ idx: 0, lastStepIdx: 1, plannerModelName: 'gemini-helium-xhigh', hasPlanExecute: true }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelDisplay, 'Orchestrator · Helium (XHigh)');
+  assert.equal(det.isCustomOrchestrator, true, 'Authoritative executor_metadata planner must be honored even for fast models');
+
+  // (c) Out-of-order explicit mobile switch completions must NOT let an older RPC overwrite a newer one!
+  scanner.recentMobileModelSends.delete(convId);
+  scanner.recordExplicitMobileModelSend(convId, 'claude-opus-5-5-high', { afterStep: 1, sentAtMs: Date.now() + 20 });
+  scanner.recordExplicitMobileModelSend(convId, 'gemini-4-neon-xhigh', { afterStep: 1, sentAtMs: Date.now() + 10 });
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'claude-opus-5-5-high', 'Older out-of-order completion must not overwrite newer mobile selection');
+});
+
+test('Native ask_question builder: structured interactionAnswers and legacy fallbackText parsing', () => {
+  const nativeQuestions = [
+    {
+      question: '手表端怎么连接和进组队房间？',
+      options: [
+        { id: '1', text: '(Recommended) 固定个人信标码：手表只填一次、开表即播' },
+        { id: '2', text: '每次填房间码：手动输入 6 位码' },
+      ],
+      isMultiSelect: false,
+    },
+    {
+      question: '手表格子需要支持显示哪些内容？',
+      options: [
+        { id: '1', text: '(Recommended) 链路状态（在线/断网、待补点数）' },
+        { id: '2', text: '组队简报（在线人数 + 距离）' },
+        { id: '3', text: '可选原生运动数据（心率 / 配速 / 距离）' },
+      ],
+      isMultiSelect: true,
+    },
+    {
+      question: '其他补充要求？',
+      options: [
+        { id: '1', text: '默认策略' },
+        { id: '2', text: '自定义策略' },
+      ],
+      isMultiSelect: false,
+    },
+  ];
+
+  // 1. Structured answers preserve options containing `、` / `/` / `+`, clamp single-select,
+  //    combine unmatched custom options + writeInResponse, and respect explicit skipped.
+  const structured = buildAskQuestionEntries(nativeQuestions, {
+    interactionAnswers: [
+      {
+        questionIndex: 0,
+        question: nativeQuestions[0].question,
+        selectedOptions: ['固定个人信标码：手表只填一次、开表即播', '每次填房间码：手动输入 6 位码'],
+        writeInResponse: '',
+        skipped: false,
+      },
+      {
+        questionIndex: 1,
+        question: nativeQuestions[1].question,
+        selectedOptions: [
+          '可选原生运动数据（心率 / 配速 / 距离）',
+          '(Recommended) 链路状态（在线/断网、待补点数）',
+        ],
+        writeInResponse: '希望离线也能缓存',
+        skipped: false,
+      },
+      {
+        questionIndex: 2,
+        question: nativeQuestions[2].question,
+        selectedOptions: [],
+        writeInResponse: '',
+        skipped: true,
+      },
+    ],
+  });
+  assert.equal(structured.length, 3);
+  assert.deepEqual(structured[0].selectedOptionIds, ['1'], 'Single-select must clamp to first matched option');
+  assert.equal(structured[0].skipped, false);
+  assert.deepEqual(structured[1].selectedOptionIds, ['1', '3'], 'Multi-select must preserve native option order and handle options containing `、`');
+  assert.equal(structured[1].isMultiSelect, true);
+  assert.equal(structured[1].writeInResponse, '希望离线也能缓存');
+  assert.equal(structured[1].skipped, false);
+  assert.deepEqual(structured[2].selectedOptionIds, []);
+  assert.equal(structured[2].skipped, true);
+
+  // 2. Legacy plain-text fallback parser handles multi-question formatted text + options containing `、` + write-in.
+  const legacyText = [
+    '1. 手表端怎么连接和进组队房间？: 固定个人信标码：手表只填一次、开表即播',
+    '2. 手表格子需要支持显示哪些内容？: 链路状态（在线/断网、待补点数）、组队简报（在线人数 + 距离）、优先低功耗',
+    '3. 其他补充要求？: 全部走直连即可',
+  ].join('\n');
+  const parsed = buildAskQuestionEntries(nativeQuestions, { fallbackText: legacyText });
+  assert.deepEqual(parsed[0].selectedOptionIds, ['1']);
+  assert.equal(parsed[0].writeInResponse, undefined);
+  assert.deepEqual(parsed[1].selectedOptionIds, ['1', '2']);
+  assert.equal(parsed[1].writeInResponse, '优先低功耗');
+  assert.deepEqual(parsed[2].selectedOptionIds, []);
+  assert.equal(parsed[2].writeInResponse, '全部走直连即可');
+  assert.equal(parsed[2].skipped, false);
+
+  // 3. Codex P1 regressions:
+  // (a) Numeric option texts (`0`, `1`, `2` with IDs `1`, `2`, `3`): selecting text `"1"` MUST match id `"2"`, NOT id `"1"`!
+  const numericQ = [
+    {
+      question: '重试次数？',
+      options: [
+        { id: '1', text: '0' },
+        { id: '2', text: '1' },
+        { id: '3', text: '2' },
+      ],
+      isMultiSelect: false,
+    },
+  ];
+  const numericStructured = buildAskQuestionEntries(numericQ, {
+    interactionAnswers: [
+      { questionIndex: 0, question: '重试次数？', selectedOptions: ['1'], writeInResponse: '', skipped: false },
+    ],
+  });
+  assert.deepEqual(numericStructured[0].selectedOptionIds, ['2'], 'Display text "1" must match option text "1" (id "2"), never option id "1"');
+  const numericLegacy = buildAskQuestionEntries(numericQ, { fallbackText: '1' });
+  assert.deepEqual(numericLegacy[0].selectedOptionIds, ['2'], 'Legacy text "1" must also match by text, never by option id');
+
+  // (b) Sparse structured interactionAnswers (only Q2 submitted) must NEVER duplicate Q2 into Q1!
+  const sparse = buildAskQuestionEntries(nativeQuestions, {
+    interactionAnswers: [
+      {
+        questionIndex: 1,
+        question: nativeQuestions[1].question,
+        selectedOptions: ['组队简报（在线人数 + 距离）'],
+        writeInResponse: '',
+        skipped: false,
+      },
+    ],
+  });
+  assert.deepEqual(sparse[0].selectedOptionIds, []);
+  assert.equal(sparse[0].skipped, true, 'Unanswered Q0 in sparse payload must remain skipped');
+  assert.deepEqual(sparse[1].selectedOptionIds, ['2']);
+  assert.equal(sparse[1].skipped, false);
+
+  // (c) Legacy single-select ambiguous custom answer (`No、Yes`) must be preserved verbatim in writeInResponse!
+  const yesNoQ = [
+    {
+      question: '是否开启？',
+      options: [
+        { id: '1', text: 'Yes' },
+        { id: '2', text: 'No' },
+      ],
+      isMultiSelect: false,
+    },
+  ];
+  const customSingle = buildAskQuestionEntries(yesNoQ, { fallbackText: 'No、Yes' });
+  assert.deepEqual(customSingle[0].selectedOptionIds, [], 'Single-select non-exact text must not be mangled into first option');
+  assert.equal(customSingle[0].writeInResponse, 'No、Yes');
+});
+
+test('Native ask_question submission: BridgeServer + InteractionService end-to-end', async (t) => {
+  const prevLsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevLsCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  t.after(() => {
+    if (prevLsAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLsAddr;
+    if (prevLsCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevLsCsrf;
+  });
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'levity-native-ask-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const appData = join(sandbox, 'app-data');
+  const brainDir = join(appData, 'brain');
+  const convsDir = join(appData, 'conversations');
+  const convId = 'native-ask-conv-001';
+  const convDir = join(brainDir, convId);
+  const logsDir = join(convDir, '.system_generated', 'logs');
+  const stateDir = join(sandbox, 'state');
+  mkdirSync(logsDir, { recursive: true });
+  mkdirSync(convsDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(convDir, 'annotations.pbtxt'), 'title:"原生提问测试"\n', 'utf-8');
+  writeFileSync(
+    join(logsDir, 'transcript.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T06:00:00Z', content: '帮我规划方案' }) + '\n',
+    'utf-8'
+  );
+
+  // Helper to seed SQLite waiting ask_question step (`ask-step-<idx>`) in conversations/<id>.db
+  const dbPath = join(convsDir, `${convId}.db`);
+  const seedWaitingAskStep = (stepIdx, questionsPayload) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS steps (
+        idx INTEGER PRIMARY KEY,
+        status INTEGER,
+        permissions BLOB,
+        step_payload BLOB
+      );
+      DELETE FROM steps;
+    `);
+    const argsJson = JSON.stringify({ questions: questionsPayload });
+    const fakePayload = Buffer.from(`\x0a\x18call_ask_native_001\x12\x0cask_question\x1a\x90${argsJson}`, 'utf-8');
+    db.prepare('INSERT INTO steps (idx, status, permissions, step_payload) VALUES (?, ?, NULL, ?)')
+      .run(stepIdx, 2, fakePayload);
+    db.close();
+  };
+
+  const nativeQuestions = [
+    {
+      question: '选择连接模式？',
+      options: [
+        { id: '1', text: '(Recommended) 固定信标、开表即播' },
+        { id: '2', text: '每次手动输码' },
+      ],
+    },
+    {
+      question: '需要哪些指标？',
+      options: [
+        { id: '1', text: '在线状态（在线/断网）' },
+        { id: '2', text: '距离与人数' },
+      ],
+      isMultiSelect: true,
+    },
+  ];
+  const sqliteQuestions = nativeQuestions.map((q) => ({
+    question: q.question,
+    options: q.options.map((o) => o.text),
+    is_multi_select: Boolean(q.isMultiSelect),
+  }));
+  seedWaitingAskStep(12, sqliteQuestions);
+
+  const metaStore = new MetaStore({ stateDir });
+  metaStore.setLsEndpoint({ address: '127.0.0.1:49999', csrf: 'csrf-native-test' });
+  const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+
+  const agentApiCalls = [];
+  const agentController = new AgentController({
+    agentApiPath: 'mock-agentapi',
+    sidecarRuntime: true,
+    brainDirsProvider: () => [appData],
+    execFn: async (_bin, args) => {
+      agentApiCalls.push(args);
+      return { stdout: '{"ok":true}', stderr: '' };
+    },
+  });
+
+  // Controllable mock Connect RPC server for GetCascadeTrajectory & HandleCascadeUserInteraction
+  let trajectoryState = {
+    trajectoryId: 'traj-native-ask-001',
+    stepIndex: 12,
+    status: 'CORTEX_STEP_STATUS_WAITING',
+    stepType: 'CORTEX_STEP_TYPE_ASK_QUESTION',
+    useRequestedInteractionShape: false,
+    recordedQuestions: null,
+    completedInteractions: null,
+  };
+  let handleBehavior = 'ok';
+  let onHandleRpcHook = null;
+  const rpcCalls = [];
+
+  const mockFetch = async (url, init) => {
+    const method = String(url).split('/').pop();
+    const reqBody = JSON.parse(String(init?.body || '{}'));
+    rpcCalls.push({ method, body: reqBody, headers: init?.headers || {} });
+
+    if (method === 'GetCascadeTrajectory') {
+      const steps = Array.from({ length: trajectoryState.stepIndex }, (_, i) => ({
+        type: 'CORTEX_STEP_TYPE_USER_INPUT',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        metadata: { sourceTrajectoryStepInfo: { trajectoryId: trajectoryState.trajectoryId, stepIndex: i } },
+      }));
+      const qPayload = { questions: trajectoryState.recordedQuestions || nativeQuestions };
+      steps.push({
+        type: trajectoryState.stepType,
+        status: trajectoryState.status,
+        metadata: {
+          sourceTrajectoryStepInfo: {
+            trajectoryId: trajectoryState.trajectoryId,
+            stepIndex: trajectoryState.stepIndex,
+          },
+        },
+        ...(trajectoryState.stepType === 'CORTEX_STEP_TYPE_ASK_QUESTION'
+          ? (trajectoryState.useRequestedInteractionShape
+              ? { requestedInteraction: { askQuestion: qPayload } }
+              : { askQuestion: qPayload })
+          : {}),
+        ...(trajectoryState.completedInteractions
+          ? { completedInteractions: trajectoryState.completedInteractions }
+          : {}),
+      });
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ trajectory: { trajectoryId: trajectoryState.trajectoryId, steps } }),
+      };
+    }
+
+    if (method === 'HandleCascadeUserInteraction') {
+      if (onHandleRpcHook) {
+        const fn = onHandleRpcHook;
+        onHandleRpcHook = null;
+        fn(reqBody);
+      }
+      if (handleBehavior === 'timeout_resolved_matching') {
+        trajectoryState.status = 'CORTEX_STEP_STATUS_DONE';
+        trajectoryState.recordedQuestions = reqBody.interaction.askQuestion.responses;
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      if (handleBehavior === 'timeout_resolved_completed_interaction') {
+        trajectoryState.status = 'CORTEX_STEP_STATUS_DONE';
+        trajectoryState.completedInteractions = [{ response: { askQuestion: reqBody.interaction.askQuestion } }];
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      if (handleBehavior === 'timeout_resolved_wrong_answer') {
+        trajectoryState.status = 'CORTEX_STEP_STATUS_DONE';
+        trajectoryState.recordedQuestions = [
+          { ...nativeQuestions[0], selectedOptionIds: ['1'], skipped: false },
+          { ...nativeQuestions[1], selectedOptionIds: [], skipped: true },
+        ];
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      if (handleBehavior === 'timeout_resolved_other_trajectory') {
+        trajectoryState.trajectoryId = 'traj-different-999';
+        trajectoryState.status = 'CORTEX_STEP_STATUS_DONE';
+        trajectoryState.recordedQuestions = reqBody.interaction.askQuestion.responses;
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      if (handleBehavior === 'timeout_error_status') {
+        trajectoryState.status = 'CORTEX_STEP_STATUS_ERROR';
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      if (handleBehavior === 'timeout_canceled_status') {
+        trajectoryState.status = 'CORTEX_STEP_STATUS_CANCELED';
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      if (handleBehavior === 'timeout_still_waiting') {
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      if (handleBehavior === 'timeout_still_running') {
+        trajectoryState.status = 'CORTEX_STEP_STATUS_RUNNING';
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      if (handleBehavior === 'connect_504_deadline_exceeded') {
+        return {
+          ok: false,
+          status: 504,
+          text: async () => JSON.stringify({ code: 'deadline_exceeded', message: 'deadline exceeded' }),
+        };
+      }
+      if (handleBehavior === 'corrupt_200_json') {
+        return { ok: true, status: 200, text: async () => '{not-valid-json' };
+      }
+      if (handleBehavior === 'handle_404_not_found') {
+        return {
+          ok: false,
+          status: 404,
+          text: async () => JSON.stringify({ code: 'not_found', message: 'interaction gone' }),
+        };
+      }
+      if (handleBehavior === 'handle_403_permission_denied') {
+        return {
+          ok: false,
+          status: 403,
+          text: async () => JSON.stringify({ code: 'permission_denied', message: 'denied' }),
+        };
+      }
+      if (handleBehavior === 'unimplemented') {
+        return {
+          ok: false,
+          status: 501,
+          text: async () => JSON.stringify({ code: 'unimplemented', message: 'not implemented' }),
+        };
+      }
+      trajectoryState.status = 'CORTEX_STEP_STATUS_DONE';
+      return { ok: true, status: 200, text: async () => '{}' };
+    }
+    return { ok: false, status: 404, text: async () => '{}' };
+  };
+
+  const interactionService = new InteractionService({ metaStore, fetchFn: mockFetch, timeoutMs: 2000 });
+  const bridge = new BridgeServer({
+    port: 0,
+    brainScanner: scanner,
+    agentController,
+    metaStore,
+    interactionService,
+    questionSettleDelayMs: 0,
+  });
+  await bridge.start();
+  t.after(() => bridge.stop());
+
+  const base = `http://127.0.0.1:${bridge.getBoundPort()}/api/v1`;
+  const authHeader = { Authorization: `Bearer ${metaStore.getToken()}`, 'Content-Type': 'application/json' };
+  const resetStep = (stepIndex, opts = {}) => {
+    seedWaitingAskStep(stepIndex, sqliteQuestions);
+    scanner.answeredInteractions.delete(convId);
+    trajectoryState = {
+      trajectoryId: 'traj-native-ask-001',
+      stepIndex,
+      status: 'CORTEX_STEP_STATUS_WAITING',
+      stepType: 'CORTEX_STEP_TYPE_ASK_QUESTION',
+      useRequestedInteractionShape: false,
+      recordedQuestions: null,
+      completedInteractions: null,
+      ...opts,
+    };
+    handleBehavior = 'ok';
+    rpcCalls.length = 0;
+  };
+
+  // 0. Health advertises `native_ask_question`
+  const healthRes = await fetch(`${base}/health`, { headers: authHeader });
+  const healthJson = await healthRes.json();
+  assert.ok(healthJson.capabilities.includes('native_ask_question'));
+
+  // 1. Modern client with `requestedInteraction.askQuestion` shape -> native RPC succeeds, ZERO agentapi calls, alreadyAnswered: false
+  resetStep(12, { useRequestedInteractionShape: true });
+  const modernRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question,message_model_ui' },
+    body: JSON.stringify({
+      clientMessageId: 'native-modern-1',
+      text: '1. 选择连接模式？: 固定信标、开表即播\n2. 需要哪些指标？: 在线状态（在线/断网）、距离与人数、省电优先',
+      answeringInteractionId: 'ask-step-12',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionAnswers: [
+        { questionIndex: 0, question: '选择连接模式？', selectedOptions: ['(Recommended) 固定信标、开表即播'], writeInResponse: '', skipped: false },
+        { questionIndex: 1, question: '需要哪些指标？', selectedOptions: ['在线状态（在线/断网）', '距离与人数'], writeInResponse: '省电优先', skipped: false },
+      ],
+      interactionCancelled: false,
+    }),
+  });
+  assert.equal(modernRes.status, 200);
+  const modernJson = await modernRes.json();
+  assert.equal(modernJson.answeredNatively, true);
+  assert.equal(modernJson.alreadyAnswered, false);
+  assert.equal(modernJson.deliveredAsUser, false);
+  assert.equal(agentApiCalls.length, 0);
+  const submitCall = rpcCalls.find((c) => c.method === 'HandleCascadeUserInteraction');
+  assert.ok(submitCall, 'Expected HandleCascadeUserInteraction RPC call');
+  assert.equal(submitCall.body.cascadeId, convId);
+  assert.equal(submitCall.body.interaction.trajectoryId, 'traj-native-ask-001');
+  assert.equal(submitCall.body.interaction.stepIndex, 12);
+  assert.equal(submitCall.body.interaction.askQuestion.cancelled, false);
+  assert.deepEqual(submitCall.body.interaction.askQuestion.responses[0].selectedOptionIds, ['1']);
+  assert.deepEqual(submitCall.body.interaction.askQuestion.responses[1].selectedOptionIds, ['1', '2']);
+  assert.equal(submitCall.body.interaction.askQuestion.responses[1].writeInResponse, '省电优先');
+
+  // 2. Legacy client (without `native_ask_question`) -> native RPC succeeds + returns `answeredNatively: true, alreadyAnswered: true` + exact parsed responses
+  resetStep(15);
+  const legacyRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'inline_images,message_model_ui' },
+    body: JSON.stringify({
+      clientMessageId: 'native-legacy-1',
+      text: '1. 选择连接模式？: 固定信标、开表即播\n2. 需要哪些指标？: 在线状态（在线/断网）、补充说明',
+      answeringInteractionId: 'ask-step-15',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(legacyRes.status, 200);
+  const legacyJson = await legacyRes.json();
+  assert.equal(legacyJson.answeredNatively, true);
+  assert.equal(legacyJson.alreadyAnswered, true);
+  assert.equal(agentApiCalls.length, 0);
+  const legacySubmit = rpcCalls.find((c) => c.method === 'HandleCascadeUserInteraction');
+  assert.ok(legacySubmit);
+  assert.deepEqual(legacySubmit.body.interaction.askQuestion.responses[0].selectedOptionIds, ['1']);
+  assert.deepEqual(legacySubmit.body.interaction.askQuestion.responses[1].selectedOptionIds, ['1']);
+  assert.equal(legacySubmit.body.interaction.askQuestion.responses[1].writeInResponse, '补充说明');
+
+  // 3. Stale question checks: (a) LS already DONE, (b) stale prompt even when ID matches (incl. cancel!), (c) Handle returns 404
+  resetStep(16, { status: 'CORTEX_STEP_STATUS_DONE' });
+  const staleRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-stale-1',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-16',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(staleRes.status, 409);
+  assert.equal((await staleRes.json()).code, 'INTERACTION_STALE');
+  assert.equal(rpcCalls.filter((c) => c.method === 'HandleCascadeUserInteraction').length, 0);
+
+  resetStep(16);
+  const stalePromptCancel = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-stale-prompt-cancel',
+      text: '',
+      answeringInteractionId: 'ask-step-16',
+      answeringInteractionPrompt: '早就过期的旧问题？',
+      interactionCancelled: true,
+    }),
+  });
+  assert.equal(stalePromptCancel.status, 409, 'Mismatched prompt must reject with 409 even when step ID matches');
+  assert.equal((await stalePromptCancel.json()).code, 'INTERACTION_STALE');
+
+  resetStep(16);
+  handleBehavior = 'handle_404_not_found';
+  const handle404Res = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-handle-404',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-16',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(handle404Res.status, 409, 'Handle 404 must be INTERACTION_STALE and NEVER fall back to CLI');
+  assert.equal((await handle404Res.json()).code, 'INTERACTION_STALE');
+  assert.equal(agentApiCalls.length, 0);
+
+  // 4. Read-back verification matrix on ambiguous outcomes (AbortError, Connect 504 deadline_exceeded, corrupt 200 JSON)
+  resetStep(17);
+  handleBehavior = 'timeout_resolved_matching';
+  const slowOkRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-timeout-ok-1',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-17',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(slowOkRes.status, 200, 'Read-back with matching recorded response must succeed');
+  assert.equal((await slowOkRes.json()).answeredNatively, true);
+
+  resetStep(17);
+  handleBehavior = 'timeout_resolved_completed_interaction';
+  const slowCompletedRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-timeout-completed-1',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-17',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(slowCompletedRes.status, 200, 'Read-back matching completedInteractions.response must succeed');
+  assert.equal((await slowCompletedRes.json()).answeredNatively, true);
+
+  for (const [idx, badMode] of [
+    [18, 'timeout_resolved_wrong_answer'],
+    [19, 'timeout_resolved_other_trajectory'],
+    [20, 'timeout_error_status'],
+    [21, 'timeout_canceled_status'],
+    [22, 'timeout_still_waiting'],
+    [23, 'timeout_still_running'],
+    [24, 'connect_504_deadline_exceeded'],
+    [25, 'corrupt_200_json'],
+  ]) {
+    resetStep(idx);
+    handleBehavior = badMode;
+    const res = await fetch(`${base}/conversations/${convId}/messages`, {
+      method: 'POST',
+      headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+      body: JSON.stringify({
+        clientMessageId: `native-ambig-${badMode}`,
+        text: '1. 选择连接模式？: 每次手动输码',
+        answeringInteractionId: `ask-step-${idx}`,
+        answeringInteractionPrompt: '选择连接模式？',
+        interactionAnswers: [
+          { questionIndex: 0, question: '选择连接模式？', selectedOptions: ['每次手动输码'], writeInResponse: '', skipped: false },
+          { questionIndex: 1, question: '需要哪些指标？', selectedOptions: [], writeInResponse: '', skipped: true },
+        ],
+      }),
+    });
+    assert.equal(res.status, 504, `${badMode} MUST fail closed with 504 SEND_OUTCOME_AMBIGUOUS`);
+    assert.equal((await res.json()).code, 'SEND_OUTCOME_AMBIGUOUS');
+    assert.equal(agentApiCalls.length, 0);
+  }
+
+  // Canonical retryKey deduplication after step 25 SEND_OUTCOME_AMBIGUOUS:
+  // (a) Reordered JSON keys in interactionAnswers -> 409 RECENT_SEND_UNCONFIRMED (0 Handle calls!)
+  rpcCalls.length = 0;
+  handleBehavior = 'ok';
+  const reorderedRetry = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-ambig-reordered-keys',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-25',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionAnswers: [
+        { skipped: true, writeInResponse: '', selectedOptions: [], question: '需要哪些指标？', questionIndex: 1 },
+        { skipped: false, writeInResponse: '', selectedOptions: ['每次手动输码'], question: '选择连接模式？', questionIndex: 0 },
+      ],
+    }),
+  });
+  assert.equal(reorderedRetry.status, 409, 'Reordered JSON keys must hit canonical uncertainSends guard');
+  assert.equal((await reorderedRetry.json()).code, 'RECENT_SEND_UNCONFIRMED');
+  assert.equal(rpcCalls.filter((c) => c.method === 'HandleCascadeUserInteraction').length, 0);
+
+  // (b) Equivalent legacy plain text retry (no interactionAnswers) + hook ID transition (with real prior hook) -> STILL blocked 409!
+  scanner.lastAskHookByConv.set(convId, { id: 'tc-hook-transitioned', prompt: '选择连接模式？', startedAt: Date.now(), hookSeq: 1 });
+  const equivPlainRetry = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'inline_images' },
+    body: JSON.stringify({
+      clientMessageId: 'native-ambig-equiv-plain',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'tc-hook-transitioned',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(equivPlainRetry.status, 409, 'Equivalent plain text / hook-id retry must hit uncertainSends guard');
+  assert.equal((await equivPlainRetry.json()).code, 'RECENT_SEND_UNCONFIRMED');
+  assert.equal(rpcCalls.filter((c) => c.method === 'HandleCascadeUserInteraction').length, 0);
+
+  // (c) Round-2 P1 #2 & P2 #4: Even if LS goes offline AND/OR a plain composer message arrives right after
+  //     the ambiguous native timeout on step 25, BOTH must be blocked 409 instead of falling back to `--as-user`!
+  const savedEp = metaStore.lsEndpoint;
+  metaStore.lsEndpoint = null;
+  const offlineFallbackAfterAmbig = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'inline_images' },
+    body: JSON.stringify({
+      clientMessageId: 'native-ambig-offline-cli-retry',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-25',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(offlineFallbackAfterAmbig.status, 409, 'Ambiguous interactive question must block CLI duplicate even when LS is offline');
+  const plainSendAfterAmbig = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: authHeader,
+    body: JSON.stringify({
+      clientMessageId: 'native-ambig-plain-composer',
+      text: '补充一句普通输入',
+    }),
+  });
+  assert.equal(plainSendAfterAmbig.status, 409, 'Plain composer send right after ambiguous timeout on same waiting question must block');
+  assert.equal(agentApiCalls.length, 0);
+  metaStore.lsEndpoint = savedEp;
+  bridge.uncertainSends.clear();
+
+  // (d) Round-2 P1 #3: Multi-question Q2 changed (Q1 same), forged/unknown hook ID with same prompt,
+  //     and out-of-bounds `{ questionIndex: 99, skipped: true }` must ALL be rejected cleanly!
+  resetStep(25);
+  const q2ChangedRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-q2-changed',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-25',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionAnswers: [
+        { questionIndex: 0, question: '选择连接模式？', selectedOptions: ['每次手动输码'], writeInResponse: '', skipped: false },
+        { questionIndex: 1, question: '早就改过的旧第二题？', selectedOptions: ['距离与人数'], writeInResponse: '', skipped: false },
+      ],
+    }),
+  });
+  assert.equal(q2ChangedRes.status, 409, 'Changed Q2 title must reject with 409 INTERACTION_STALE');
+  assert.equal((await q2ChangedRes.json()).code, 'INTERACTION_STALE');
+
+  const forgedHookCancel = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-forged-hook-cancel',
+      text: '',
+      answeringInteractionId: 'tc-arbitrary-stale-hook-999',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionCancelled: true,
+    }),
+  });
+  assert.equal(forgedHookCancel.status, 409, 'Unknown/stale hook ID with matching prompt must NOT cancel current SQLite question');
+  assert.equal((await forgedHookCancel.json()).code, 'INTERACTION_STALE');
+
+  const outOfBoundsSkip = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-oob-skip',
+      text: '',
+      answeringInteractionId: 'ask-step-25',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionAnswers: [{ questionIndex: 99, skipped: true }],
+    }),
+  });
+  assert.equal(outOfBoundsSkip.status, 400, 'Out-of-bounds skipped entry must not bypass empty-answer check');
+  assert.equal((await outOfBoundsSkip.json()).code, 'EMPTY_ANSWER');
+
+  // (e) Round-2 P2 #1: completedInteractions with DONE status + mismatched embedded trajectoryId/stepIndex must NOT report 200!
+  resetStep(25);
+  onHandleRpcHook = () => {
+    trajectoryState.status = 'CORTEX_STEP_STATUS_DONE';
+    trajectoryState.completedInteractions = [
+      {
+        response: {
+          trajectoryId: 'wrong-traj',
+          stepIndex: 25,
+          askQuestion: {
+            cancelled: false,
+            responses: [
+              { ...nativeQuestions[0], selectedOptionIds: ['2'], skipped: false },
+              { ...nativeQuestions[1], selectedOptionIds: [], skipped: true },
+            ],
+          },
+        },
+      },
+    ];
+  };
+  handleBehavior = 'timeout_still_waiting';
+  const badCompletedRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-bad-completed-meta',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-25',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(badCompletedRes.status, 504, 'DONE read-back with mismatched embedded trajectoryId must fail closed 504');
+  bridge.uncertainSends.clear();
+
+  // (e2) Round-3 P1 #1 & #3: Stop clears old hook ID (cannot cancel future same-prompt question),
+  //      AND out-of-range Q2 answer on shrunk 1-question prompt rejects 409 INTERACTION_STALE!
+  resetStep(25);
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PreToolUse',
+    toolCall: { id: 'tc-old-turn-hook', name: 'ask_question', args: { questions: sqliteQuestions } },
+  });
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'Stop' });
+  const postStopHookCancel = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-post-stop-hook-cancel',
+      text: '',
+      answeringInteractionId: 'tc-old-turn-hook',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionCancelled: true,
+    }),
+  });
+  assert.equal(postStopHookCancel.status, 409, 'Old hook cleared by Stop must never cancel a newer same-prompt question');
+
+  const extraQRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-extra-q-stale',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-25',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionAnswers: [
+        { questionIndex: 0, question: '选择连接模式？', selectedOptions: ['每次手动输码'], writeInResponse: '', skipped: false },
+        { questionIndex: 2, question: '已删掉的旧第三题？', selectedOptions: ['旧答案'], writeInResponse: '', skipped: false },
+      ],
+    }),
+  });
+  assert.equal(extraQRes.status, 409, 'Out-of-range questionIndex carrying answer/title must reject 409 INTERACTION_STALE');
+
+  // (f) Round-2 P1 #1: Exception during normalization/upload lookup MUST release interaction lock (ZERO deadlock!)
+  resetStep(25);
+  const origGetStaged = metaStore.getStagedUpload.bind(metaStore);
+  metaStore.getStagedUpload = () => { throw new Error('simulated storage fault'); };
+  const faultRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-lock-fault',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-25',
+      answeringInteractionPrompt: '选择连接模式？',
+      attachments: ['nonexistent-id'],
+    }),
+  });
+  metaStore.getStagedUpload = origGetStaged;
+  assert.equal(faultRes.status, 400);
+  assert.equal(bridge.inFlightInteractionAnswers.has(convId), false, 'Interaction lock MUST be released after early error (no deadlock)');
+
+  // 5. 403 permission_denied must NOT retry HandleCascadeUserInteraction with alternate CSRF header!
+  resetStep(26);
+  handleBehavior = 'handle_403_permission_denied';
+  const permDeniedRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-403-perm-denied',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-26',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(permDeniedRes.status, 403);
+  assert.equal(
+    rpcCalls.filter((c) => c.method === 'HandleCascadeUserInteraction').length,
+    1,
+    '403 permission_denied must never duplicate mutating HandleCascadeUserInteraction'
+  );
+
+  // 6a. Newer PreToolUse(ask_question) arriving during native RPC MUST NOT be wiped by old answer completion!
+  resetStep(27);
+  onHandleRpcHook = () => {
+    scanner.recordHookEvent({
+      conversationId: convId,
+      hookEventName: 'PreToolUse',
+      toolCall: {
+        id: 'tc-newer-ask-28',
+        name: 'ask_question',
+        args: { questions: [{ question: '下一道全新问题？', options: ['A', 'B'] }] },
+      },
+    });
+  };
+  const midHookRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-mid-hook-27',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-27',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(midHookRes.status, 200);
+  assert.equal(
+    scanner.inFlightTools.get(convId)?.id,
+    'tc-newer-ask-28',
+    'Newer PreToolUse(ask_question) arriving during RPC must survive old answer completion'
+  );
+  scanner.inFlightTools.delete(convId);
+
+  // 6b. Post-RPC ENOSPC in BOTH recordMobileUserMessageAt AND recordHookEvent must STILL return 200
+  //     AND run markInteractionAnsweredOnMobile so a second device gets alreadyAnswered:true (0 duplicate Handle)!
+  resetStep(270);
+  const origRecordMobAt = metaStore.recordMobileUserMessageAt.bind(metaStore);
+  metaStore.recordMobileUserMessageAt = () => { throw new Error('ENOSPC: timestamp write failed'); };
+  const origRecordHook = scanner.recordHookEvent.bind(scanner);
+  let throwNextPreInv = true;
+  scanner.recordHookEvent = (ev) => {
+    if (throwNextPreInv && ev.hookEventName === 'PreInvocation') {
+      throwNextPreInv = false;
+      throw new Error('ENOSPC: no space left on device');
+    }
+    return origRecordHook(ev);
+  };
+  const enospcRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-enospc-270',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-270',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  metaStore.recordMobileUserMessageAt = origRecordMobAt;
+  scanner.recordHookEvent = origRecordHook;
+  assert.equal(enospcRes.status, 200, 'Post-RPC local bookkeeping failure must not fail confirmed native submit');
+  const dupAfterEnospc = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-enospc-270-second-device',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-270',
+      answeringInteractionPrompt: '选择连接模式？',
+    }),
+  });
+  assert.equal(dupAfterEnospc.status, 200);
+  assert.equal((await dupAfterEnospc.json()).alreadyAnswered, true);
+  assert.equal(rpcCalls.filter((c) => c.method === 'HandleCascadeUserInteraction').length, 1);
+
+  // 7. Interactive answer WITH attachment must NOT silently drop attachments on native path!
+  resetStep(28);
+  const upRes = await fetch(`${base}/uploads`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${metaStore.getToken()}`,
+      'x-file-name': 'spec.txt',
+      'x-conversation-id': convId,
+      'x-mime-type': 'text/plain',
+    },
+    body: 'attached-spec',
+  });
+  const { uploadId } = await upRes.json();
+  const attAnsRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-with-att-28',
+      text: '1. 选择连接模式？: 每次手动输码',
+      answeringInteractionId: 'ask-step-28',
+      answeringInteractionPrompt: '选择连接模式？',
+      attachments: [uploadId],
+    }),
+  });
+  assert.equal(attAnsRes.status, 200);
+  assert.equal(rpcCalls.filter((c) => c.method === 'HandleCascadeUserInteraction').length, 0, 'Answer with attachment must skip native RPC instead of dropping attachment');
+  assert.equal(agentApiCalls.length, 1);
+
+  // 8. interactionCancelled: true with empty text -> sends `{ askQuestion: { cancelled: true } }` natively
+  resetStep(29);
+  const cancelRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-cancel-1',
+      text: '',
+      answeringInteractionId: 'ask-step-29',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionCancelled: true,
+    }),
+  });
+  assert.equal(cancelRes.status, 200);
+  const cancelCall = rpcCalls.find((c) => c.method === 'HandleCascadeUserInteraction');
+  assert.deepEqual(cancelCall.body.interaction.askQuestion, { cancelled: true });
+  assert.equal(agentApiCalls.length, 1);
+
+  // 9. 501 unimplemented -> cleanly falls back to legacy agentapi `--as-user` (resolving selectedOptionIds by question title even when questionIndex is omitted!)
+  resetStep(30);
+  handleBehavior = 'unimplemented';
+  const fbRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-fallback-1',
+      text: '',
+      answeringInteractionId: 'ask-step-30',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionAnswers: [
+        { question: '需要哪些指标？', selectedOptionIds: ['2'], writeInResponse: '加一条说明', skipped: false },
+      ],
+    }),
+  });
+  assert.equal(fbRes.status, 200);
+  assert.equal(agentApiCalls.length, 2, '501 unimplemented must cleanly fall back to agentapi send-message with resolved selectedOptionIds');
+  assert.deepEqual(agentApiCalls[1].slice(0, 3), ['send-message', '--as-user', convId]);
+  assert.ok(agentApiCalls[1][3].includes('距离与人数'), 'CLI fallback must resolve selectedOptionIds against matched question title (Q2), not Q1');
+  assert.ok(agentApiCalls[1][3].includes('加一条说明'));
+
+  // 10. When LS endpoint is unavailable: health omits `native_ask_question`, and interactionCancelled returns 501 UNSUPPORTED!
+  resetStep(31);
+  metaStore.lsEndpoint = null;
+  const noLsHealth = await (await fetch(`${base}/health`, { headers: authHeader })).json();
+  assert.equal(noLsHealth.capabilities.includes('native_ask_question'), false, 'Health must omit native_ask_question when LS is unavailable');
+  const noLsCancelRes = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeader, 'X-Levity-Capabilities': 'native_ask_question' },
+    body: JSON.stringify({
+      clientMessageId: 'native-cancel-no-ls-1',
+      text: '',
+      answeringInteractionId: 'ask-step-31',
+      answeringInteractionPrompt: '选择连接模式？',
+      interactionCancelled: true,
+    }),
+  });
+  assert.equal(noLsCancelRes.status, 501);
+  assert.equal((await noLsCancelRes.json()).code, 'UNSUPPORTED');
+  assert.equal(agentApiCalls.length, 2, 'Cancelled interaction without LS endpoint must never fall back to agentapi');
 });

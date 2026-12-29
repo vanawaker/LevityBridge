@@ -16,6 +16,11 @@ import { ApnsPusher } from './apns-pusher.mjs';
 import { LEAKED_ASSISTANT_PREVIEW_FALLBACK, sanitizeAssistantLeakedTail } from './brain-scanner.mjs';
 import { BridgeUpdater } from './bridge-updater.mjs';
 import { ConversationService, ConversationServiceError } from './conversation-service.mjs';
+import {
+  formatStructuredAnswersAsText,
+  InteractionService,
+  InteractionServiceError,
+} from './interaction-service.mjs';
 import { parseImageDimensionsFromBuffer } from './image-dimensions.mjs';
 import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
 import { MODEL_FAMILIES } from './model-catalog.mjs';
@@ -315,6 +320,7 @@ function fingerprintSummary(conv) {
     conv.hasUnread ? '1' : '0',
     conv.manualUnread ? '1' : '0',
     conv.currentModelId || '',
+    conv.currentModelDisplay || '',
     conv.sessionMode || 'agent',
     conv.workspacePath || '',
     conv.workspaceName || '',
@@ -389,6 +395,7 @@ export class BridgeServer {
     apnsPusher = null,
     quotaMonitor = null,
     conversationService = null,
+    interactionService = null,
     pollIntervalMs = 750,
     questionSettleDelayMs = 350,
     bridgeUpdater = null,
@@ -432,6 +439,7 @@ export class BridgeServer {
     this.apnsPusher = apnsPusher || new ApnsPusher({ metaStore });
     this.quotaMonitor = quotaMonitor || new QuotaMonitor({ metaStore });
     this.conversationService = conversationService || new ConversationService({ metaStore });
+    this.interactionService = interactionService || new InteractionService({ metaStore });
     if (this.brainScanner) {
       this.brainScanner.modelCatalogProvider = () => this.quotaMonitor?.getModelCatalog?.() ?? null;
     }
@@ -507,6 +515,7 @@ export class BridgeServer {
         'upload_idempotency',
         'message_idempotency',
         ...(this.agentController?.supportsMessageModel ? ['message_model'] : []),
+        ...(this.interactionService?.isAvailable?.() ? ['native_ask_question'] : []),
       ],
       serverId: this.serverId,
       instanceId: this.instanceId,
@@ -1160,6 +1169,8 @@ export class BridgeServer {
     const {
       convDir,
       detectedModelId,
+      isCustomOrchestrator,
+      orchestratorPlannerModelId,
       hasPendingBackgroundTasks,
       notFullyIdle,
       lastTriggerStepIndex,
@@ -1217,6 +1228,8 @@ export class BridgeServer {
     const {
       convDir,
       detectedModelId,
+      isCustomOrchestrator,
+      orchestratorPlannerModelId,
       hasPendingBackgroundTasks,
       notFullyIdle,
       lastTriggerStepIndex,
@@ -1720,6 +1733,16 @@ export class BridgeServer {
     // an accepted system wakeup in response to an asynchronous executor error.
     if (!ids?.length) {
       return fail(503, 'MODEL_CATALOG_UNAVAILABLE', '暂时无法获取桌面端可用模型，消息未发送。请刷新后重试。');
+    }
+    // Custom Desktop Orchestrator combinations (e.g. Claude Opus 5.5 planner + Helium executor)
+    // have no preset `gemini-pro-orchestrator*` CLI ID. When the user keeps the session model
+    // unchanged and the underlying planner model is still available, inherit Desktop natively
+    // via `--as-user` without `--model=` instead of blocking or downgrading out of Orchestrator.
+    if (!override && detail?.isCustomOrchestrator) {
+      if (detail.orchestratorPlannerModelId && ids.includes(detail.orchestratorPlannerModelId)) {
+        return { model: null, preserveAsUser: true };
+      }
+      return fail(409, 'MESSAGE_MODEL_UNAVAILABLE', '当前模型不可用，消息未发送。请在模型面板重新选择，或在 Antigravity 中切换模型。');
     }
     const model = override || detail?.currentModelId;
     if (!model || !ids.includes(model)) {
@@ -2490,6 +2513,8 @@ export class BridgeServer {
         const answeringInteractionPrompt = typeof body.answeringInteractionPrompt === 'string'
           ? body.answeringInteractionPrompt.trim()
           : '';
+        const interactionAnswers = Array.isArray(body.interactionAnswers) ? body.interactionAnswers : null;
+        const interactionCancelled = body.interactionCancelled === true;
         const idempKey = `${convId}:${clientMessageId}`;
 
         // Server-side idempotency guard: deduplicate identical clientMessageId replays or concurrent retries.
@@ -2521,49 +2546,105 @@ export class BridgeServer {
         }
 
         const executeSend = async () => {
-          // If another device is concurrently answering an interaction on this conversation,
-          // serialize behind it so we never return a fake `alreadyAnswered` before the first send
-          // actually succeeds — and if the first send timed out with ambiguous delivery status,
-          // fail closed with 504 instead of resending a duplicate answer!
-          if (answeringInteractionId) {
-            while (this.inFlightInteractionAnswers.has(convId)) {
-              const prevOutcome = await this.inFlightInteractionAnswers.get(convId).catch(() => null);
-              if (prevOutcome?.ambiguousTimeout) {
-                return {
-                  status: 504,
-                  payload: {
-                    ok: false,
-                    code: 'SEND_OUTCOME_AMBIGUOUS',
-                    error: '上一笔回答发送超时且结果未确认，请先刷新会话避免重复提交',
-                  },
-                };
-              }
+          // Serialize behind any in-flight interaction answer on this conversation so plain
+          // composer sends and multi-device answers never race or double-submit; if the
+          // in-flight interactive answer timed out ambiguously, fail closed instead of duplicating.
+          while (this.inFlightInteractionAnswers.has(convId)) {
+            const prevOutcome = await this.inFlightInteractionAnswers.get(convId).catch(() => null);
+            if (answeringInteractionId && prevOutcome?.ambiguousTimeout) {
+              return {
+                status: 504,
+                payload: {
+                  ok: false,
+                  code: 'SEND_OUTCOME_AMBIGUOUS',
+                  error: '上一笔回答发送超时且结果未确认，请先刷新会话避免重复提交',
+                },
+              };
             }
           }
 
           let releaseAnswerLock = null;
           let answerLockPromise = null;
           let lockOutcome = { ok: false, ambiguousTimeout: false };
-          if (answeringInteractionId) {
+          let incrementedInFlightMobile = false;
+          let addedPending = false;
+          const acquireInteractionLock = () => {
+            if (answerLockPromise) return;
             answerLockPromise = new Promise((resolve) => {
               releaseAnswerLock = resolve;
             });
             this.inFlightInteractionAnswers.set(convId, answerLockPromise);
-          }
+          };
+          const buildInteractiveAmbiguousKeys = (stepIds, promptText, { forLookup = false, hookId = '' } = {}) => {
+            const keys = [];
+            const ids = Array.isArray(stepIds) ? stepIds : [stepIds];
+            let hasConcreteSqliteId = false;
+            for (const rawId of ids) {
+              const cleanId = String(rawId || '').trim();
+              if (!cleanId) continue;
+              if (/^ask-step-\d+$/.test(cleanId)) hasConcreteSqliteId = true;
+              keys.push(createHash('sha256').update(JSON.stringify(['interactive_ambig_step', convId, cleanId])).digest('hex'));
+            }
+            const cleanPrompt = String(promptText || '').trim();
+            const cleanHook = String(hookId || '').trim();
+            // Scope hook-only prompt bridge key by the active hookId so a hook-only timeout
+            // blocks the SAME hook when it materializes into SQLite, without falsely blocking
+            // a brand-new same-prompt question after the hook ends or rotates!
+            if (cleanPrompt && cleanHook && (forLookup || !hasConcreteSqliteId)) {
+              keys.push(createHash('sha256').update(JSON.stringify(['interactive_ambig_hook_prompt', convId, cleanHook, cleanPrompt])).digest('hex'));
+            }
+            return keys;
+          };
+          const recordInteractiveAmbiguous = (retryKeyVal, canonicalKeyVal, stepIds, promptText, hookId = '') => {
+            const uncertainUntil = Date.now() + 120_000;
+            if (retryKeyVal) this.uncertainSends.set(retryKeyVal, uncertainUntil);
+            if (canonicalKeyVal) this.uncertainSends.set(canonicalKeyVal, uncertainUntil);
+            for (const k of buildInteractiveAmbiguousKeys(stepIds, promptText, { forLookup: false, hookId })) {
+              this.uncertainSends.set(k, uncertainUntil);
+            }
+          };
 
-          const sendStartedAt = Date.now();
-          const sendStartedHookSeq = this.brainScanner?._hookSeq || 0;
-          this.lastMobileUserMessageAtByConv.set(convId, sendStartedAt);
-          this.inFlightMobileSends.set(convId, (this.inFlightMobileSends.get(convId) || 0) + 1);
-          let addedPending = false;
-          // A manual retry from a restored iOS draft gets a *new* UUID. Protect
-          // this same conversation + payload briefly if the first RPC timed out.
-          const retryKey = createHash('sha256').update(JSON.stringify([convId, text, answeringInteractionId,
-            (Array.isArray(body.attachments) ? body.attachments : []).map(item => {
-              const a = this.metaStore.getStagedUpload(typeof item === 'string' ? item : item?.uploadId);
-              return a ? [a.name, a.sizeBytes] : null;
-            })])).digest('hex');
+          let retryKey = null;
+          let activeQuestionForAmbig = null;
+          let preSendStepIdForAmbig = null;
           try {
+            if (answeringInteractionId) {
+              acquireInteractionLock();
+            }
+
+            const sendStartedAt = Date.now();
+            const sendStartedHookSeq = this.brainScanner?._hookSeq || 0;
+            this.lastMobileUserMessageAtByConv.set(convId, sendStartedAt);
+            this.inFlightMobileSends.set(convId, (this.inFlightMobileSends.get(convId) || 0) + 1);
+            incrementedInFlightMobile = true;
+            const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
+            const normalizedAnswersForKey = Array.isArray(interactionAnswers)
+              ? [...interactionAnswers]
+                  .filter((a) => a && typeof a === 'object')
+                  .map((a, idx) => [
+                    Number.isInteger(a.questionIndex) ? a.questionIndex : idx,
+                    typeof a.question === 'string' ? a.question.trim() : '',
+                    Array.isArray(a.selectedOptionIds) ? a.selectedOptionIds.map((x) => String(x ?? '').trim()).filter(Boolean) : [],
+                    Array.isArray(a.selectedOptions) ? a.selectedOptions.map((x) => String(x ?? '').trim()).filter(Boolean) : [],
+                    typeof a.writeInResponse === 'string' ? a.writeInResponse.trim() : '',
+                    Boolean(a.skipped),
+                  ])
+                  .sort((a, b) => a[0] - b[0])
+              : null;
+            // A manual retry from a restored iOS draft gets a *new* UUID. Protect
+            // this same conversation + payload briefly if the first RPC timed out.
+            retryKey = createHash('sha256').update(JSON.stringify([
+              convId,
+              text,
+              answeringInteractionId,
+              interactionCancelled,
+              normalizedAnswersForKey,
+              rawAttachments.map(item => {
+                const a = this.metaStore.getStagedUpload(typeof item === 'string' ? item : (item?.uploadId || item?.id));
+                return a ? [a.name, a.sizeBytes] : null;
+              }),
+            ])).digest('hex');
+
             for (const [key, expires] of this.uncertainSends) {
               if (expires <= sendStartedAt) this.uncertainSends.delete(key);
             }
@@ -2582,10 +2663,25 @@ export class BridgeServer {
                 ? await this.quotaMonitor.readMessageModelIds()
                 : null;
             this.#markConversationViewed(convId, sendStartedAt, { explicit: true });
-            const beforeDetail = await this.brainScanner.getConversationDetail(convId);
-            const activeQuestion = beforeDetail?.pendingInteraction?.kind === 'question'
+            let beforeDetail = await this.brainScanner.getConversationDetail(convId);
+            let activeQuestion = beforeDetail?.pendingInteraction?.kind === 'question'
               ? beforeDetail.pendingInteraction
               : null;
+
+            // If a plain composer send (without answeringInteractionId) sees an unanswered question,
+            // acquire the per-conversation interaction lock too so a concurrent sheet submission
+            // cannot race and double-answer the same prompt.
+            if (!answeringInteractionId && activeQuestion && !activeQuestion.answeredOnMobile) {
+              while (this.inFlightInteractionAnswers.has(convId)) {
+                await this.inFlightInteractionAnswers.get(convId).catch(() => null);
+              }
+              acquireInteractionLock();
+              beforeDetail = await this.brainScanner.getConversationDetail(convId);
+              activeQuestion = beforeDetail?.pendingInteraction?.kind === 'question'
+                ? beforeDetail.pendingInteraction
+                : null;
+            }
+            activeQuestionForAmbig = activeQuestion;
 
             // Capture matching pre-send SQLite step ID (if already materialized) BEFORE agentapi runs,
             // so post-send pinning never accidentally binds to a brand-new question that arrived during send.
@@ -2607,6 +2703,29 @@ export class BridgeServer {
                 }
               }
             }
+            preSendStepIdForAmbig = preSendStepId;
+
+            // Cross-path unconfirmed guard: if an earlier interactive submission on this exact
+            // waiting question timed out ambiguously, block BOTH sheet retries (even across
+            // hook->SQLite ID transition or LS outage) AND plain composer sends until refreshed!
+            if (activeQuestion && !activeQuestion.answeredOnMobile) {
+              const currentHookId = this.brainScanner.lastAskHookByConv?.get?.(convId)?.id || '';
+              const ambigKeys = buildInteractiveAmbiguousKeys(
+                [preSendStepId, activeQuestion.id, answeringInteractionId],
+                activeQuestion.prompt,
+                { forLookup: true, hookId: currentHookId }
+              );
+              if (ambigKeys.some((k) => this.uncertainSends.has(k))) {
+                return {
+                  status: 409,
+                  payload: {
+                    ok: false,
+                    code: 'RECENT_SEND_UNCONFIRMED',
+                    error: '这道题刚刚提交过回答但结果未确认。请先刷新会话，2 分钟内已阻止重复提交。',
+                  },
+                };
+              }
+            }
 
             // When submitted from the dedicated PendingInteractionSheet, bind strictly to the
             // question the user saw so stale sheets never answer a new question and concurrent
@@ -2622,14 +2741,21 @@ export class BridgeServer {
                   },
                 };
               }
-              const exactIdMatch = activeQuestion.id === answeringInteractionId;
+              const activePromptTrimmed = String(activeQuestion.prompt || '').trim();
+              const promptMatchesOrUnset = !answeringInteractionPrompt || activePromptTrimmed === answeringInteractionPrompt;
+              const exactIdMatch = activeQuestion.id === answeringInteractionId && promptMatchesOrUnset;
               const existingRecord = this.brainScanner.answeredInteractions?.get(convId) || null;
+              const lastAskHook = this.brainScanner.lastAskHookByConv?.get?.(convId) || null;
+              const hookIdKnownForConv =
+                (lastAskHook && lastAskHook.id === answeringInteractionId) ||
+                (existingRecord && existingRecord.id === answeringInteractionId);
               const bridgedHookToSqliteMatch =
                 !/^ask-step-\d+$/.test(answeringInteractionId) &&
                 /^ask-step-\d+$/.test(activeQuestion.id) &&
+                hookIdKnownForConv &&
                 (!existingRecord?.stepId || existingRecord.stepId === activeQuestion.id) &&
                 Boolean(answeringInteractionPrompt) &&
-                String(activeQuestion.prompt || '').trim() === answeringInteractionPrompt;
+                activePromptTrimmed === answeringInteractionPrompt;
               if (!exactIdMatch && !bridgedHookToSqliteMatch) {
                 return {
                   status: 409,
@@ -2639,6 +2765,61 @@ export class BridgeServer {
                     error: '该确认提示已更新为新问题，请刷新后重新选择',
                   },
                 };
+              }
+              // Also verify multi-question titles in structured interactionAnswers against activeQuestion.questions
+              if (
+                !interactionCancelled &&
+                Array.isArray(interactionAnswers) &&
+                Array.isArray(activeQuestion.questions) &&
+                activeQuestion.questions.length > 0
+              ) {
+                for (const a of interactionAnswers) {
+                  if (!a || typeof a !== 'object') continue;
+                  const qStr = typeof a.question === 'string' ? a.question.trim() : '';
+                  const hasPayload =
+                    Boolean(qStr) ||
+                    (Array.isArray(a.selectedOptions) && a.selectedOptions.length > 0) ||
+                    (Array.isArray(a.selectedOptionIds) && a.selectedOptionIds.length > 0) ||
+                    (typeof a.writeInResponse === 'string' && Boolean(a.writeInResponse.trim()));
+                  if (Number.isInteger(a.questionIndex)) {
+                    if (a.questionIndex < 0 || a.questionIndex >= activeQuestion.questions.length) {
+                      if (hasPayload) {
+                        return {
+                          status: 409,
+                          payload: {
+                            ok: false,
+                            code: 'INTERACTION_STALE',
+                            error: '该确认提示已更新为新问题，请刷新后重新选择',
+                          },
+                        };
+                      }
+                    } else if (
+                      qStr &&
+                      String(activeQuestion.questions[a.questionIndex]?.question || '').trim() !== qStr
+                    ) {
+                      return {
+                        status: 409,
+                        payload: {
+                          ok: false,
+                          code: 'INTERACTION_STALE',
+                          error: '该确认提示已更新为新问题，请刷新后重新选择',
+                        },
+                      };
+                    }
+                  } else if (
+                    qStr &&
+                    !activeQuestion.questions.some((qItem) => String(qItem?.question || '').trim() === qStr)
+                  ) {
+                    return {
+                      status: 409,
+                      payload: {
+                        ok: false,
+                        code: 'INTERACTION_STALE',
+                        error: '该确认提示已更新为新问题，请刷新后重新选择',
+                      },
+                    };
+                  }
+                }
               }
               if (activeQuestion.answeredOnMobile) {
                 return {
@@ -2655,23 +2836,176 @@ export class BridgeServer {
               }
             }
 
+            if (interactionCancelled && rawAttachments.length > 0) {
+              return {
+                status: 400,
+                payload: {
+                  ok: false,
+                  code: 'INVALID_REQUEST',
+                  error: '取消提问不能附带附件',
+                },
+              };
+            }
+
             const isInteractiveAnswer = Boolean(answeringInteractionId && activeQuestion && !activeQuestion.answeredOnMobile);
+            const clientSupportsNativeAskQuestion = this.#clientSupportsCapability(req, parsedUrl, 'native_ask_question');
+            const effectiveFallbackText =
+              text || (isInteractiveAnswer ? formatStructuredAnswersAsText(interactionAnswers, activeQuestion?.questions) : '');
+            // Native HandleCascadeUserInteraction has no attachment field; when attachments are present,
+            // route through the CLI send workflow so attachments are materialized rather than silently dropped.
+            if (isInteractiveAnswer && rawAttachments.length === 0 && this.interactionService?.isAvailable?.()) {
+              const stepMatch = /^ask-step-(\d+)$/.exec(String(preSendStepId || activeQuestion.id || ''));
+              const expectedStepIndex = stepMatch ? Number(stepMatch[1]) : null;
+              try {
+                const nativeRes = await this.interactionService.submitAskQuestion(convId, {
+                  expectedStepIndex,
+                  expectedPrompt: answeringInteractionPrompt || activeQuestion.prompt,
+                  interactionAnswers,
+                  fallbackText: text,
+                  cancelled: interactionCancelled,
+                  onBeforeSubmit: (canonicalKey) => {
+                    if (canonicalKey && this.uncertainSends.has(canonicalKey)) {
+                      throw new InteractionServiceError(
+                        'RECENT_SEND_UNCONFIRMED',
+                        '这条回答刚刚提交过，结果仍未确认。请先刷新会话，2 分钟内已阻止重复提交。',
+                        409,
+                        { canonicalKey }
+                      );
+                    }
+                  },
+                });
+                lockOutcome = { ok: true, ambiguousTimeout: false };
+                // Isolate EVERY post-submit local bookkeeping step independently from confirmed native RPC success:
+                // an ENOSPC in one metadata write must never skip markInteractionAnsweredOnMobile or fail HTTP 200!
+                try {
+                  this.metaStore.recordMobileUserMessageAt?.(convId, sendStartedAt);
+                } catch (persistErr) {
+                  console.error('[LevityBridge] Non-fatal post-native-ask timestamp error:', persistErr?.message);
+                }
+                try {
+                  const answerPreview = effectiveFallbackText || (interactionCancelled ? '已跳过提问' : '已提交回答');
+                  this.brainScanner.markInteractionAnsweredOnMobile?.(convId, activeQuestion, answerPreview, {
+                    knownStepId: preSendStepId || (nativeRes?.stepIndex !== undefined ? `ask-step-${nativeRes.stepIndex}` : null),
+                  });
+                } catch (markErr) {
+                  console.error('[LevityBridge] Non-fatal post-native-ask answered mark error:', markErr?.message);
+                }
+                try {
+                  const currentInFlight = this.brainScanner.inFlightTools?.get?.(convId);
+                  if (currentInFlight?.askQuestion && (currentInFlight.hookSeq || 0) <= sendStartedHookSeq) {
+                    this.brainScanner.inFlightTools.delete(convId);
+                  }
+                } catch (cleanErr) {
+                  console.error('[LevityBridge] Non-fatal post-native-ask inFlight cleanup error:', cleanErr?.message);
+                }
+                try {
+                  this.brainScanner.recordHookEvent({
+                    conversationId: convId,
+                    hookEventName: 'PreInvocation',
+                    syntheticBeforeMs: sendStartedAt,
+                    syntheticBeforeHookSeq: sendStartedHookSeq,
+                  });
+                } catch (hookErr) {
+                  console.error('[LevityBridge] Non-fatal post-native-ask hook synthesis error:', hookErr?.message);
+                }
+                return {
+                  status: 200,
+                  payload: {
+                    ok: true,
+                    conversationId: convId,
+                    clientMessageId,
+                    answeredNatively: true,
+                    // Legacy iOS clients without `native_ask_question` clean up their optimistic user
+                    // bubble and refresh cleanly when `alreadyAnswered: true` since native resolution
+                    // does not create a USER_INPUT transcript bubble.
+                    alreadyAnswered: !clientSupportsNativeAskQuestion,
+                    deliveredAsUser: false,
+                    attachments: [],
+                  },
+                  postSendSync: {
+                    convId,
+                    shouldSettleQuestion: this.questionSettleDelayMs > 0,
+                  },
+                };
+              } catch (nativeErr) {
+                const allowLegacyFallback = Boolean(
+                  nativeErr instanceof InteractionServiceError &&
+                  nativeErr.fallbackAllowed &&
+                  !interactionCancelled &&
+                  Boolean(effectiveFallbackText)
+                );
+                if (!allowLegacyFallback) {
+                  if (nativeErr instanceof InteractionServiceError && nativeErr.code === 'RECENT_SEND_UNCONFIRMED') {
+                    return {
+                      status: 409,
+                      payload: {
+                        ok: false,
+                        code: 'RECENT_SEND_UNCONFIRMED',
+                        error: nativeErr.message || '这条回答刚刚提交过，结果仍未确认。请先刷新会话，2 分钟内已阻止重复提交。',
+                      },
+                    };
+                  }
+                  if (nativeErr instanceof InteractionServiceError && nativeErr.code === 'INTERACTION_STALE') {
+                    return {
+                      status: 409,
+                      payload: {
+                        ok: false,
+                        code: 'INTERACTION_STALE',
+                        error: nativeErr.message || '该确认提示已结束，请刷新会话',
+                      },
+                    };
+                  }
+                  if (nativeErr instanceof InteractionServiceError && nativeErr.code === 'SEND_OUTCOME_AMBIGUOUS') {
+                    lockOutcome = { ok: false, ambiguousTimeout: true };
+                    const hookIdForAmbig =
+                      this.brainScanner.lastAskHookByConv?.get?.(convId)?.id ||
+                      (!/^ask-step-\d+$/.test(String(activeQuestion.id || '')) ? activeQuestion.id : '');
+                    recordInteractiveAmbiguous(
+                      retryKey,
+                      nativeErr.canonicalKey,
+                      [preSendStepId, activeQuestion.id, answeringInteractionId],
+                      activeQuestion.prompt,
+                      hookIdForAmbig
+                    );
+                    return {
+                      status: 504,
+                      payload: {
+                        ok: false,
+                        code: 'SEND_OUTCOME_AMBIGUOUS',
+                        error: nativeErr.message || '未能确认桌面端是否收到回答，请先刷新会话',
+                      },
+                    };
+                  }
+                  throw nativeErr;
+                }
+              }
+            }
+            if (interactionCancelled) {
+              return {
+                status: 501,
+                payload: {
+                  ok: false,
+                  code: 'UNSUPPORTED',
+                  error: '当前桌面端暂不支持远程取消提问，请在电脑上操作',
+                },
+              };
+            }
+            const cliText = effectiveFallbackText;
             const selection = this.#resolveMessageModel(body, beforeDetail, ids, {
               allowInteractiveFallback: isInteractiveAnswer,
               inheritDesktopModel: shouldInheritDesktopModel,
             });
             if (selection?.status) return selection;
             const model = selection?.model ?? null;
-            if (model && this.metaStore.peekHookInjections(convId).length) {
+            if ((model || selection?.preserveAsUser) && this.metaStore.peekHookInjections(convId).length) {
               return { status: 409, payload: { ok: false, code: 'PREVIOUS_SEND_PENDING',
                 error: '上一条消息仍在等待桌面端接收，请先刷新会话，避免重复发送。' } };
             }
             const existingMeta = this.metaStore.getConversationMeta(convId);
             const sessionMode = existingMeta?.sessionMode || body.mode || 'agent';
 
-            const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
             const effectivePendingText =
-              text || (rawAttachments.length > 0 ? `请查看附件` : '');
+              cliText || (rawAttachments.length > 0 ? `请查看附件` : '');
             const stagedPreviewAttachments = rawAttachments
               .map((item) => {
                 const uploadId = typeof item === 'string' ? item : item?.uploadId || item?.id;
@@ -2687,7 +3021,7 @@ export class BridgeServer {
                 };
               })
               .filter(Boolean);
-            const shouldUseAsUser = Boolean(activeQuestion && !activeQuestion.answeredOnMobile);
+            const shouldUseAsUser = Boolean((activeQuestion && !activeQuestion.answeredOnMobile) || selection?.preserveAsUser);
             const afterStep = (model || shouldUseAsUser)
               ? (beforeDetail?.items ?? []).reduce((n, it) => !it.pending && it.stepIndex < 999000 ? Math.max(n, it.stepIndex) : n, -1)
               : null;
@@ -2698,7 +3032,7 @@ export class BridgeServer {
               afterStep,
             });
             addedPending = true;
-            const result = await this.agentController.sendMessage(convId, text, {
+            const result = await this.agentController.sendMessage(convId, cliText, {
               clientMessageId,
               workspacePath: beforeDetail?.workspacePath || existingMeta?.workspacePath || null,
               sessionMode,
@@ -2706,8 +3040,15 @@ export class BridgeServer {
               metaStore: this.metaStore,
               asUser: shouldUseAsUser,
               model,
+              preserveAsUser: Boolean(selection?.preserveAsUser),
             });
             lockOutcome = { ok: true, ambiguousTimeout: false };
+            if (model && hasExplicitModelOverride) {
+              this.brainScanner.recordExplicitMobileModelSend?.(convId, model, {
+                afterStep: typeof afterStep === 'number' ? afterStep : -1,
+                sentAtMs: sendStartedAt,
+              });
+            }
             // Once agentController.sendMessage succeeded, never let a post-send metadata disk error
             // (e.g. ENOSPC) fail the RPC or prevent caching the idempotent clientMessageId result.
             try {
@@ -2752,7 +3093,16 @@ export class BridgeServer {
             }
             if (lockOutcome.ambiguousTimeout || err?.code === 'SEND_OUTCOME_AMBIGUOUS') {
               lockOutcome.ambiguousTimeout = true;
-              this.uncertainSends.set(retryKey, Date.now() + 120_000);
+              const hookIdForAmbig =
+                this.brainScanner.lastAskHookByConv?.get?.(convId)?.id ||
+                (!/^ask-step-\d+$/.test(String(activeQuestionForAmbig?.id || '')) ? activeQuestionForAmbig?.id : '');
+              recordInteractiveAmbiguous(
+                retryKey,
+                null,
+                [preSendStepIdForAmbig, activeQuestionForAmbig?.id, answeringInteractionId],
+                activeQuestionForAmbig?.prompt,
+                hookIdForAmbig
+              );
               return { status: 504, payload: { ok: false, code: 'SEND_OUTCOME_AMBIGUOUS',
                 error: '未能确认桌面端是否收到消息。请先刷新会话，避免重复发送。' } };
             }
@@ -2762,9 +3112,11 @@ export class BridgeServer {
               this.inFlightInteractionAnswers.delete(convId);
             }
             releaseAnswerLock?.(lockOutcome);
-            const remaining = (this.inFlightMobileSends.get(convId) || 1) - 1;
-            if (remaining <= 0) this.inFlightMobileSends.delete(convId);
-            else this.inFlightMobileSends.set(convId, remaining);
+            if (incrementedInFlightMobile) {
+              const remaining = (this.inFlightMobileSends.get(convId) || 1) - 1;
+              if (remaining <= 0) this.inFlightMobileSends.delete(convId);
+              else this.inFlightMobileSends.set(convId, remaining);
+            }
           }
         };
 
@@ -3366,12 +3718,12 @@ export class BridgeServer {
           ? err.statusCode
           : err instanceof WorkspaceError
             ? err.status
-            : err instanceof ConversationServiceError
+            : err instanceof ConversationServiceError || err instanceof InteractionServiceError
               ? err.statusCode
               : (typeof err?.statusCode === 'number' ? err.statusCode : 400);
       this.#sendJson(res, status, {
         error: err?.message || 'Internal Server Error',
-        ...(err instanceof ResourceError || err instanceof WorkspaceError || err instanceof ConversationServiceError || err?.code
+        ...(err instanceof ResourceError || err instanceof WorkspaceError || err instanceof ConversationServiceError || err instanceof InteractionServiceError || err?.code
           ? { code: err.code }
           : {}),
       });

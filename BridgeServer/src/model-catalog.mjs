@@ -324,11 +324,16 @@ export function parseDynamicModelCatalog(cascadeModelConfigData) {
     });
   }
 
+  const variantSortRank = (v) => {
+    const labelKey = String(v?.thinkingLabel || '').trim().toLowerCase();
+    if (labelKey && THINKING_ORDER.has(labelKey)) return THINKING_ORDER.get(labelKey);
+    return thinkingSortRank(v?.thinking);
+  };
   const modelFamilies = [];
   for (const fid of familyOrder) {
     const fam = familyMap.get(fid);
     if (!fam || fam.variants.length === 0) continue;
-    fam.variants.sort((a, b) => thinkingSortRank(a.thinking) - thinkingSortRank(b.thinking));
+    fam.variants.sort((a, b) => variantSortRank(a) - variantSortRank(b));
     modelFamilies.push(fam);
   }
 
@@ -395,5 +400,141 @@ export function lookupModelInfo(raw, dynamicFamilies = null, defaultModelId = nu
     familyName: clean,
     shortFamily: clean,
     provider: inferProvider(clean, clean),
+  };
+}
+
+/**
+ * Returns true for faster executor-tier models that Antigravity Orchestrator
+ * commonly offloads routine steps to (`Gemini Helium`, `Gemini Hydrogen`,
+ * `Flash`, `Claude Sonnet`). Used to prefer the turn's planner model when
+ * resolving an active Orchestrator session's primary model.
+ */
+export function isOrchestratorExecutorModel(info) {
+  if (!info || typeof info !== 'object') return false;
+  const key = `${info.familyId || ''} ${info.id || ''} ${info.shortFamily || ''}`.toLowerCase();
+  return /\b(?:helium|hydrogen|flash|sonnet)\b|gemini-helium|gemini-4-hydrogen|gemini-3\.\d+-flash|claude-sonnet/.test(key);
+}
+
+/**
+ * Promotes a resolved planner model into its corresponding Antigravity
+ * Orchestrator representation when `plan_execute` is active on a conversation.
+ *
+ * - Matches live/static preset Orchestrator variants (e.g. `Gemini Carbon` ->
+ *   `gemini-pro-orchestrator` / `Orch · Carbon`, `Gemini Neon` ->
+ *   `gemini-pro-orchestrator-neon` / `Orch · Neon`).
+ * - For custom Desktop Orchestrator planners without a matching preset ID
+ *   (e.g. `Claude Opus 5.5`), returns a display-only custom Orchestrator record
+ *   (`id: null`, `isCustomOrchestrator: true`, `orchestratorPlannerModelId`) so
+ *   mobile displays Orchestrator accurately and avoids clobbering Desktop with
+ *   a non-Orchestrator `--model=` override.
+ */
+export function resolveOrchestratorModelInfo(
+  plannerInfo,
+  dynamicFamilies = null,
+  { allowCustomPlanner = true } = {}
+) {
+  if (!plannerInfo || typeof plannerInfo !== 'object') return null;
+  if (plannerInfo.familyId === 'orchestrator') {
+    return {
+      ...plannerInfo,
+      isCustomOrchestrator: false,
+      orchestratorPlannerModelId: plannerInfo.orchestratorPlannerModelId || plannerInfo.id || null,
+    };
+  }
+
+  // If the only observed model is an uncorroborated executor-tier step (not confirmed by
+  // authoritative `executor_metadata` or an earlier planner step), surface clean Orchestrator
+  // display and fail closed (`isCustomOrchestrator: false`) so offload never bypasses retirement.
+  if (!allowCustomPlanner) {
+    return {
+      id: null,
+      thinking: 'high',
+      thinkingLabel: 'Orchestrator',
+      displayName: 'Orchestrator',
+      shortLabel: 'Orchestrator',
+      familyId: 'orchestrator',
+      familyName: 'Orchestrator',
+      shortFamily: 'Orchestrator',
+      provider: 'google',
+      isCustomOrchestrator: false,
+      orchestratorPlannerModelId: null,
+    };
+  }
+
+  const hasLiveCatalog = Array.isArray(dynamicFamilies) && dynamicFamilies.length > 0;
+  const activeFamilies = hasLiveCatalog ? dynamicFamilies : MODEL_FAMILIES;
+  const orchFamily = activeFamilies.find((f) => f && f.familyId === 'orchestrator');
+
+  // If the live catalog is present and exposes NO Orchestrator family at all (e.g. account/tier
+  // without Orchestrator access), fail closed rather than allowing custom Orchestrator sends.
+  if (hasLiveCatalog && (!orchFamily || !Array.isArray(orchFamily.variants) || orchFamily.variants.length === 0)) {
+    const baseShort = String(plannerInfo.shortFamily || plannerInfo.familyName || plannerInfo.displayName || '').trim() || 'Custom';
+    const effort = String(plannerInfo.thinkingLabel || '').trim();
+    const effortSuffix = effort && effort.toLowerCase() !== 'default' ? ` (${effort})` : '';
+    return {
+      id: null,
+      thinking: plannerInfo.thinking || 'high',
+      thinkingLabel: baseShort,
+      displayName: `Orchestrator · ${baseShort}${effortSuffix}`,
+      shortLabel: `Orch · ${baseShort}`,
+      familyId: 'orchestrator',
+      familyName: 'Orchestrator',
+      shortFamily: 'Orchestrator',
+      provider: plannerInfo.provider || 'google',
+      isCustomOrchestrator: false,
+      orchestratorPlannerModelId: null,
+    };
+  }
+
+  // Match preset Orchestrator variants ONLY when the planner effort matches the preset tier:
+  // - Orchestrator (Carbon) -> Carbon (High)
+  // - Orchestrator (Neon) -> Neon (High / XHigh)
+  // - Orchestrator (Argon) -> Argon (High)
+  // Custom effort overrides (e.g. Carbon Low / Medium) preserve Desktop via custom Orchestrator.
+  if (orchFamily && Array.isArray(orchFamily.variants) && orchFamily.variants.length > 0) {
+    const shortLower = String(plannerInfo.shortFamily || '').trim().toLowerCase();
+    const familyLower = String(plannerInfo.familyId || '').trim().toLowerCase();
+    const thinkingLower = String(plannerInfo.thinking || '').trim().toLowerCase();
+    const matched = orchFamily.variants.find((v) => {
+      const labelLower = String(v?.thinkingLabel || '').trim().toLowerCase();
+      if (!labelLower) return false;
+      const familyMatches =
+        shortLower === labelLower ||
+        familyLower === labelLower ||
+        familyLower.endsWith(`-${labelLower}`);
+      if (!familyMatches) return false;
+      if (labelLower === 'neon') {
+        return thinkingLower === 'high' || thinkingLower === 'xhigh' || thinkingLower === '';
+      }
+      return thinkingLower === 'high' || thinkingLower === '';
+    });
+    if (matched) {
+      return {
+        ...matched,
+        familyId: orchFamily.familyId,
+        familyName: orchFamily.familyName,
+        shortFamily: orchFamily.shortFamily,
+        provider: orchFamily.provider,
+        isCustomOrchestrator: false,
+        orchestratorPlannerModelId: plannerInfo.id || null,
+      };
+    }
+  }
+
+  const baseShort = String(plannerInfo.shortFamily || plannerInfo.familyName || plannerInfo.displayName || '').trim() || 'Custom';
+  const effort = String(plannerInfo.thinkingLabel || '').trim();
+  const effortSuffix = effort && effort.toLowerCase() !== 'default' ? ` (${effort})` : '';
+  return {
+    id: null,
+    thinking: plannerInfo.thinking || 'high',
+    thinkingLabel: baseShort,
+    displayName: `Orchestrator · ${baseShort}${effortSuffix}`,
+    shortLabel: `Orch · ${baseShort}`,
+    familyId: 'orchestrator',
+    familyName: 'Orchestrator',
+    shortFamily: 'Orchestrator',
+    provider: plannerInfo.provider || 'google',
+    isCustomOrchestrator: true,
+    orchestratorPlannerModelId: plannerInfo.id || null,
   };
 }
