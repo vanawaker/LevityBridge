@@ -12,7 +12,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { readImageDimensions } from './image-dimensions.mjs';
 import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
-import { isOrchestratorExecutorModel, lookupModelInfo, resolveOrchestratorModelInfo } from './model-catalog.mjs';
+import {
+  isInternalOrchestratorWorkerModel,
+  isOrchestratorExecutorModel,
+  lookupModelInfo,
+  resolveOrchestratorModelInfo,
+} from './model-catalog.mjs';
 import { computeResourceId, isBlockedSecretPath } from './resource-resolver.mjs';
 import { DesktopProjects, findWorkspaceDirectory, isLazyHomeDirectory, workspacePathMetadata } from './workspace-paths.mjs';
 
@@ -139,6 +144,7 @@ const EXPLICIT_CANCEL_ERROR_RE =
   /(?:stream was interrupted|user_canceled|user cancelled|canceled by user|cancelled by user|stopped by user|aborted by user|用户已取消|已中止)/i;
 const TRANSIENT_RETRY_ERROR_RE = /^API error\s*\(attempt\s+\d+\)/i;
 const INTERNAL_UNRESOLVED_MODEL_KEY_RE = /^(?:models\/)?(?:MODEL_PLACEHOLDER_|MODEL_ALIAS_)/i;
+const RAW_ORCHESTRATOR_WORKER_NAME_RE = /(?:^|[-_])worker(?:[-_]|$)/i;
 
 function readProtoVarint(buf, offset) {
   let result = 0n;
@@ -292,8 +298,10 @@ function extractExecutorMetadataFromRow(row) {
     const topRes = readProtoFieldsChecked(buf);
     if (!topRes.complete) return null;
     let lastStepIdx = null;
+    let modelEnum = null;
     let plannerModelName = null;
     let hasPlanExecute = false;
+    let executionModelEnum = null;
     let sawPlannerConfig = false;
     for (const top of topRes.fields) {
       if (top.fieldNumber === 3 && top.wireType === 0) {
@@ -307,11 +315,20 @@ function extractExecutorMetadataFromRow(row) {
             if (!pcRes.complete) return null;
             sawPlannerConfig = true;
             for (const pc of pcRes.fields) {
-              if (pc.fieldNumber === 28 && pc.wireType === 2) {
+              if (pc.fieldNumber === 1 && pc.wireType === 0) {
+                modelEnum = pc.value;
+              } else if (pc.fieldNumber === 28 && pc.wireType === 2) {
                 const modelStr = pc.value.toString('utf8').trim();
                 if (modelStr) plannerModelName = modelStr;
               } else if (pc.fieldNumber === 60 && pc.wireType === 2) {
+                const peRes = readProtoFieldsChecked(pc.value);
+                if (!peRes.complete) return null;
                 hasPlanExecute = true;
+                for (const pe of peRes.fields) {
+                  if (pe.fieldNumber === 1 && pe.wireType === 0) {
+                    executionModelEnum = pe.value;
+                  }
+                }
               }
             }
           }
@@ -320,10 +337,19 @@ function extractExecutorMetadataFromRow(row) {
     }
     if (!sawPlannerConfig) return null;
     if (lastStepIdx === null && !plannerModelName && !hasPlanExecute) return null;
+    const isEnumExecutionWorker = Boolean(
+      hasPlanExecute &&
+      modelEnum !== null &&
+      executionModelEnum !== null &&
+      modelEnum === executionModelEnum
+    );
     return {
       lastStepIdx: lastStepIdx === null ? 0 : lastStepIdx,
+      modelEnum,
       plannerModelName,
       hasPlanExecute,
+      executionModelEnum,
+      isEnumExecutionWorker,
     };
   } catch {
     return null;
@@ -2094,6 +2120,8 @@ export class BrainScanner {
       hasMtimeFallbackReply: false,
       lastAssistantStepIndex: -1,
       lastTriggerStepIndex: -1,
+      lastUserTurnStepIndex: -1,
+      lastUserTurnMs: 0,
       lastNoReplyStepIndex: -1,
       lastAssistantSigMeta: null,
       cachedSigMeta: null,
@@ -2105,8 +2133,10 @@ export class BrainScanner {
       lastStepType: null,
       detectedModelRaw: null,
       detectedModelMs: 0,
+      detectedModelStepIndex: -1,
       turnFirstModelRaw: null,
       turnFirstModelMs: 0,
+      turnModelHistory: [],
       prevTurnFirstModelRaw: null,
       detectedMode: null,
       activeFocus: null,
@@ -2255,6 +2285,11 @@ export class BrainScanner {
         if (stepIdx > state.lastTriggerStepIndex) {
           state.lastTriggerStepIndex = stepIdx;
         }
+        if (stepIdx > state.lastUserTurnStepIndex) {
+          state.lastUserTurnStepIndex = stepIdx;
+          const uMs = createdAt ? Date.parse(createdAt) || 0 : 0;
+          if (uMs > state.lastUserTurnMs) state.lastUserTurnMs = uMs;
+        }
         if (state.lastAssistantStepIndex >= 0) {
           state.hasNonBookkeepingStepAfterLastAssistant = true;
         }
@@ -2269,14 +2304,17 @@ export class BrainScanner {
         }
         state.turnFirstModelRaw = null;
         state.turnFirstModelMs = 0;
+        state.turnModelHistory = [];
         const rawContent = step.content || '';
         const settings = extractSettingsChanges(rawContent);
         if (settings.modelName) {
           state.detectedModelRaw = settings.modelName;
+          state.detectedModelStepIndex = stepIdx;
           const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
           if (stepMs > state.detectedModelMs) state.detectedModelMs = stepMs;
           state.turnFirstModelRaw = settings.modelName;
           state.turnFirstModelMs = stepMs;
+          state.turnModelHistory.push({ model: settings.modelName, stepIdx });
         }
         const desktopAtts = extractDesktopAttachments(step);
         const text = stripUserWrapper(rawContent);
@@ -2326,6 +2364,9 @@ export class BrainScanner {
         const sysContent = String(step.content || '');
         const mobile = extractMobilePrompt(sysContent, this.silentPromptMarkers);
         if (mobile && mobile.text) {
+          if (stepIdx > state.lastUserTurnStepIndex) {
+            state.lastUserTurnStepIndex = stepIdx;
+          }
           if (state.pendingError) {
             commitErrorToState(state.pendingError);
             state.pendingError = null;
@@ -2344,6 +2385,7 @@ export class BrainScanner {
           }
           state.turnFirstModelRaw = null;
           state.turnFirstModelMs = 0;
+          state.turnModelHistory = [];
           if (mobile.mode) state.detectedMode = mobile.mode;
           if (!state.firstUserText && !mobile.isControlOnly) state.firstUserText = mobile.text;
           state.lastPreviewSource = {
@@ -2412,7 +2454,16 @@ export class BrainScanner {
             state.turnFirstModelMs = stepMs;
           }
           state.detectedModelRaw = stepModel;
+          state.detectedModelStepIndex = stepIdx;
           if (stepMs > state.detectedModelMs) state.detectedModelMs = stepMs;
+          // Keep the latest stepIdx per unique model in the current turn so long alternating
+          // executor sequences (e.g. Helium <-> M559) can NEVER evict an earlier concrete planner!
+          const existingHistIdx = state.turnModelHistory.findIndex((e) => e.model === stepModel);
+          if (existingHistIdx !== -1) {
+            state.turnModelHistory.splice(existingHistIdx, 1);
+          }
+          state.turnModelHistory.push({ model: stepModel, stepIdx });
+          if (state.turnModelHistory.length > 32) state.turnModelHistory.shift();
         }
         const rawToolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
         const batchMeta = [];
@@ -2834,6 +2885,8 @@ export class BrainScanner {
       lastAssistantReplyMs,
       lastAssistantStepIndex: state.lastAssistantStepIndex,
       lastTriggerStepIndex: state.lastTriggerStepIndex,
+      lastUserTurnStepIndex: state.lastUserTurnStepIndex,
+      lastUserTurnMs: state.lastUserTurnMs,
       lastNoReplyStepIndex: state.lastNoReplyStepIndex,
       lastAssistantReplySig,
       lastAssistantLegacyImageReplySig,
@@ -2843,8 +2896,10 @@ export class BrainScanner {
       inferredWorkspace,
       detectedModelRaw: state.detectedModelRaw,
       detectedModelMs: state.detectedModelMs,
+      detectedModelStepIndex: state.detectedModelStepIndex,
       turnFirstModelRaw: state.turnFirstModelRaw,
       turnFirstModelMs: state.turnFirstModelMs,
+      turnModelHistory: state.turnModelHistory.slice(),
       prevTurnFirstModelRaw: state.prevTurnFirstModelRaw,
       detectedMode: state.detectedMode,
       activeFocus: state.activeFocus,
@@ -2872,6 +2927,8 @@ export class BrainScanner {
       lastAssistantReplyMs: 0,
       lastAssistantStepIndex: -1,
       lastTriggerStepIndex: -1,
+      lastUserTurnStepIndex: -1,
+      lastUserTurnMs: 0,
       lastNoReplyStepIndex: -1,
       lastAssistantReplySig: '',
       lastAssistantLegacyImageReplySig: '',
@@ -2881,8 +2938,10 @@ export class BrainScanner {
       inferredWorkspace: null,
       detectedModelRaw: null,
       detectedModelMs: 0,
+      detectedModelStepIndex: -1,
       turnFirstModelRaw: null,
       turnFirstModelMs: 0,
+      turnModelHistory: [],
       prevTurnFirstModelRaw: null,
       detectedMode: null,
       activeFocus: null,
@@ -3279,12 +3338,64 @@ export class BrainScanner {
 
         // 4. Latest executor_metadata row reveals whether Antigravity actually ran the latest
         // turn in Orchestrator (`planExecuteConfig`) mode and which planner model led the turn.
+        // Keep raw DB facts + contiguous same-regime `backtrackCandidates` in the cache so
+        // `resolveModelAndMode` can resolve worker backtracking using live `dynamicFamilies`
+        // and current turn boundaries without stale catalog assumptions.
         try {
           const emRow = db
             .prepare(`SELECT idx, data FROM executor_metadata ORDER BY idx DESC LIMIT 1`)
             .get();
           if (emRow) {
             execMeta = extractExecutorMetadataFromRow(emRow);
+            const latestLooksLikeWorkerName = Boolean(
+              execMeta?.plannerModelName && RAW_ORCHESTRATOR_WORKER_NAME_RE.test(execMeta.plannerModelName)
+            );
+            if (execMeta && execMeta.hasPlanExecute && (execMeta.isEnumExecutionWorker || latestLooksLikeWorkerName)) {
+              const prevStmt = db.prepare(
+                `SELECT idx, data FROM executor_metadata WHERE idx < ? ORDER BY idx DESC LIMIT 256`
+              );
+              const backtrackCandidates = [];
+              for (const prevRow of prevStmt.iterate(emRow.idx)) {
+                const prevMeta = extractExecutorMetadataFromRow(prevRow);
+                if (!prevMeta || !prevMeta.hasPlanExecute) break;
+                if (
+                  execMeta.executionModelEnum !== null &&
+                  prevMeta.executionModelEnum !== null &&
+                  prevMeta.executionModelEnum !== execMeta.executionModelEnum
+                ) {
+                  break;
+                }
+                if (!prevMeta.isEnumExecutionWorker) {
+                  const prevHasAuthoritativeNonWorkerEnum = Boolean(
+                    prevMeta.modelEnum !== null &&
+                    prevMeta.executionModelEnum !== null &&
+                    prevMeta.modelEnum !== prevMeta.executionModelEnum
+                  );
+                  if (prevMeta.plannerModelName || prevHasAuthoritativeNonWorkerEnum) {
+                    backtrackCandidates.push({
+                      lastStepIdx: prevMeta.lastStepIdx,
+                      modelEnum: prevMeta.modelEnum,
+                      plannerModelName: prevMeta.plannerModelName || null,
+                      hasAuthoritativeNonWorkerEnum: prevHasAuthoritativeNonWorkerEnum,
+                    });
+                  }
+                  // Stop immediately upon reaching an authoritative non-worker enum planner
+                  // (even if its plannerModelName is absent, so a retired/nameless planner is
+                  // NEVER skipped in favor of an older row), or a clear non-worker-named planner.
+                  if (
+                    prevHasAuthoritativeNonWorkerEnum ||
+                    (prevMeta.plannerModelName && !RAW_ORCHESTRATOR_WORKER_NAME_RE.test(prevMeta.plannerModelName)) ||
+                    backtrackCandidates.length >= 8
+                  ) {
+                    break;
+                  }
+                }
+              }
+              execMeta = {
+                ...execMeta,
+                backtrackCandidates,
+              };
+            }
           }
         } catch {
           // Minimal fixture DBs may omit executor_metadata; ignore safely.
@@ -4066,25 +4177,163 @@ export class BrainScanner {
       return resolveStrictInfo(normalized);
     };
 
-    const hookRaw = normalizeRawModelKey(hook?.modelName);
-    const transcriptRaw = normalizeRawModelKey(parsed?.detectedModelRaw);
-    const hookModelChangedMs = hook?.modelChangedAt || 0;
-    const transcriptModelMs = parsed?.detectedModelMs || 0;
+    const currentUserTurnStartStep =
+      typeof parsed?.lastUserTurnStepIndex === 'number' ? parsed.lastUserTurnStepIndex : -1;
+    const rawExecMeta = execMeta;
+    if (rawExecMeta && rawExecMeta.hasPlanExecute) {
+      const rawName = rawExecMeta.plannerModelName || null;
+      // When protobuf enum fields explicitly prove `modelEnum !== executionModelEnum`, the row
+      // is structurally NOT an execution worker (even if a retired custom model's ID contains
+      // `-worker-`, e.g. `my-worker-pro`). Never backtrack away from an authoritative planner enum!
+      const hasAuthoritativeNonWorkerEnum = Boolean(
+        rawExecMeta.modelEnum !== null &&
+        rawExecMeta.executionModelEnum !== null &&
+        rawExecMeta.modelEnum !== rawExecMeta.executionModelEnum
+      );
+      const latestIsInternalWorker = Boolean(
+        !hasAuthoritativeNonWorkerEnum &&
+        rawName &&
+        isInternalOrchestratorWorkerModel(rawName, dynamicFamilies)
+      );
+      const candidates = Array.isArray(rawExecMeta.backtrackCandidates)
+        ? rawExecMeta.backtrackCandidates
+        : [];
+      if (latestIsInternalWorker) {
+        const recovered = candidates.find(
+          (c) =>
+            c &&
+            (c.hasAuthoritativeNonWorkerEnum ||
+              (c.plannerModelName && !isInternalOrchestratorWorkerModel(c.plannerModelName, dynamicFamilies)))
+        );
+        if (recovered && recovered.plannerModelName) {
+          execMeta = {
+            ...rawExecMeta,
+            rawModelName: rawName,
+            plannerModelName: recovered.plannerModelName,
+            modelEnum: recovered.modelEnum,
+            recoveredFromWorker: true,
+            workerOnly: false,
+            hasAuthoritativeNonWorkerEnum: Boolean(recovered.hasAuthoritativeNonWorkerEnum),
+          };
+        } else {
+          execMeta = {
+            ...rawExecMeta,
+            rawModelName: rawName,
+            plannerModelName: null,
+            recoveredFromWorker: false,
+            workerOnly: true,
+            namelessPlanner: Boolean(recovered && !recovered.plannerModelName),
+            hasAuthoritativeNonWorkerEnum,
+          };
+        }
+      } else if (rawExecMeta.isEnumExecutionWorker) {
+        // Selectable model whose enum matches executionModelEnum (e.g. Helium + Helium):
+        // ONLY backtrack to an earlier planner row from the SAME real user turn (`lastUserTurnStepIndex`,
+        // unaffected by background task heartbeats / system notifications) so an intentional
+        // new-turn switch to a fast custom planner is NEVER overwritten by a previous turn!
+        const sameTurnRecovered =
+          currentUserTurnStartStep >= 0
+            ? candidates.find(
+                (c) =>
+                  c &&
+                  typeof c.lastStepIdx === 'number' &&
+                  c.lastStepIdx >= currentUserTurnStartStep &&
+                  (c.hasAuthoritativeNonWorkerEnum ||
+                    (c.plannerModelName && !isInternalOrchestratorWorkerModel(c.plannerModelName, dynamicFamilies)))
+              )
+            : null;
+        if (sameTurnRecovered) {
+          if (sameTurnRecovered.plannerModelName) {
+            execMeta = {
+              ...rawExecMeta,
+              rawModelName: rawName,
+              plannerModelName: sameTurnRecovered.plannerModelName,
+              modelEnum: sameTurnRecovered.modelEnum,
+              recoveredFromWorker: true,
+              workerOnly: false,
+              hasAuthoritativeNonWorkerEnum: Boolean(sameTurnRecovered.hasAuthoritativeNonWorkerEnum),
+            };
+          } else {
+            // Same-turn nameless authoritative non-worker planner row: fail closed instead of
+            // promoting the downstream execution model (e.g. Helium) to a custom planner!
+            execMeta = {
+              ...rawExecMeta,
+              rawModelName: rawName,
+              plannerModelName: null,
+              recoveredFromWorker: false,
+              workerOnly: true,
+              namelessPlanner: true,
+              hasAuthoritativeNonWorkerEnum: false,
+            };
+          }
+        }
+      } else if (hasAuthoritativeNonWorkerEnum) {
+        execMeta = {
+          ...rawExecMeta,
+          hasAuthoritativeNonWorkerEnum: true,
+        };
+      }
+    }
 
+    const rawHookKey = normalizeRawModelKey(hook?.modelName);
+    const rawTranscriptModelStep =
+      typeof parsed?.detectedModelStepIndex === 'number' ? parsed.detectedModelStepIndex : -1;
+    const execLastStep = typeof execMeta?.lastStepIdx === 'number' ? execMeta.lastStepIdx : -1;
+    // Use `lastUserTurnStepIndex` (real user turns only) rather than `lastTriggerStepIndex` so
+    // background heartbeat SYSTEM_MESSAGE rows do NOT falsely invalidate covering `executor_metadata`.
     const latestTurnStep = Math.max(
-      typeof parsed?.lastTriggerStepIndex === 'number' ? parsed.lastTriggerStepIndex : -1,
+      currentUserTurnStartStep,
       typeof parsed?.lastAssistantStepIndex === 'number' ? parsed.lastAssistantStepIndex : -1
     );
-    const execLastStep = typeof execMeta?.lastStepIdx === 'number' ? execMeta.lastStepIdx : -1;
     const execMetaCoversLatestTurn = Boolean(
       execMeta && (latestTurnStep >= 0 ? execLastStep >= latestTurnStep : execLastStep >= 0)
     );
+    const detectedModelNewerThanExecMeta = Boolean(
+      execMeta && rawTranscriptModelStep >= 0 && rawTranscriptModelStep > execLastStep
+    );
+    const workerBoundaryHit = Boolean(
+      execMeta?.workerOnly &&
+      (
+        execMetaCoversLatestTurn ||
+        (currentUserTurnStartStep >= 0 && execLastStep >= currentUserTurnStartStep) ||
+        rawTranscriptModelStep < 0 ||
+        rawTranscriptModelStep <= execLastStep ||
+        isInternalOrchestratorWorkerModel(parsed?.detectedModelRaw, dynamicFamilies)
+      )
+    );
+    // When SQLite recorded a `workerOnly` regime boundary and the transcript's latest observed
+    // `step.model` is strictly OLDER than that `workerOnly` row (e.g. omitted `step.model`, even
+    // after a subsequent `USER_INPUT` arrives), ignore the stale earlier-turn `transcript.jsonl` model.
+    const transcriptModelFromEarlierTurn = Boolean(
+      workerBoundaryHit &&
+      rawTranscriptModelStep >= 0 &&
+      (
+        (execLastStep >= 0 && rawTranscriptModelStep < execLastStep) ||
+        (currentUserTurnStartStep >= 0 && rawTranscriptModelStep < currentUserTurnStartStep)
+      )
+    );
+    const transcriptRaw = transcriptModelFromEarlierTurn
+      ? ''
+      : normalizeRawModelKey(parsed?.detectedModelRaw);
+    const hookModelChangedMs = hook?.modelChangedAt || 0;
+    const transcriptModelMs = transcriptModelFromEarlierTurn ? 0 : (parsed?.detectedModelMs || 0);
+    const parsedMtimeMs = parsed?.mtimeMs || 0;
+    const lastUserTurnMs = parsed?.lastUserTurnMs || 0;
+    const staleHookAcrossWorkerBoundary = Boolean(
+      workerBoundaryHit &&
+      rawHookKey &&
+      (
+        !hookModelChangedMs ||
+        (parsedMtimeMs > 0 && hookModelChangedMs <= parsedMtimeMs) ||
+        (lastUserTurnMs > 0 && hookModelChangedMs <= lastUserTurnMs)
+      )
+    );
+    const hookRaw = staleHookAcrossWorkerBoundary ? '' : rawHookKey;
 
     const hasAnnFile = Boolean(dbEntry?.hasAnnotationFile);
     const annPlanExecute = Boolean(dbEntry?.planExecute);
     const annExplicitFalse = Boolean(dbEntry?.planExecuteExplicitFalse);
     const annPlanObservedMs = dbEntry?.planExecuteObservedMtimeMs || dbEntry?.annMtimeMs || 0;
-    const parsedMtimeMs = parsed?.mtimeMs || 0;
 
     // If Levity itself just explicitly sent `--as-user --model=<modelId>` via user override,
     // hold that authoritative model until `executor_metadata` lands past `afterStep` (or until
@@ -4110,6 +4359,7 @@ export class BrainScanner {
             currentModelDisplay: switchedInfo.displayName || null,
             currentModelShort: switchedInfo.shortLabel || null,
             isCustomOrchestrator: false,
+            preserveDesktopOrchestrator: false,
             orchestratorPlannerModelId: switchedInfo.id || null,
             sessionMode: savedMeta?.sessionMode || parsed.detectedMode || 'agent',
           };
@@ -4137,7 +4387,13 @@ export class BrainScanner {
     }
 
     const rawDetectedInfo = authoritativeRaw ? resolveLive(authoritativeRaw) : null;
-    const hasDetectedModelSignal = Boolean(authoritativeRaw);
+    const hasDetectedModelSignal = Boolean(
+      authoritativeRaw ||
+      parsed?.detectedModelRaw ||
+      execMeta?.plannerModelName ||
+      execMeta?.rawModelName ||
+      execMeta?.workerOnly
+    );
 
     // Antigravity Orchestrator (`plan_execute: true`) logs the underlying planner/executor model
     // in `transcript.jsonl` (`step.model`) rather than `gemini-pro-orchestrator*`. Reconcile with
@@ -4147,8 +4403,13 @@ export class BrainScanner {
       annPlanObservedMs > 0 && (parsedMtimeMs === 0 || annPlanObservedMs >= parsedMtimeMs)
     );
 
+    const execMetaInCurrentTurn = Boolean(
+      execMetaCoversLatestTurn ||
+      (execMeta && currentUserTurnStartStep >= 0 && execLastStep >= currentUserTurnStartStep)
+    );
+
     let isOrchestratorActive = false;
-    if (execMetaCoversLatestTurn) {
+    if (execMetaCoversLatestTurn || (execMetaInCurrentTurn && execMeta?.hasPlanExecute)) {
       if (execMeta.hasPlanExecute) {
         // Turn ran in Orchestrator; respect a Desktop toggle OFF (`plan_execute:false`
         // or removing `plan_execute:true`) ONLY when that annotation change occurred at or
@@ -4166,17 +4427,203 @@ export class BrainScanner {
       isOrchestratorActive = true;
     }
 
+    const isConflictingModelKey = (raw) => {
+      const clean = normalizeRawModelKey(raw);
+      if (!clean || !catalog?.modelKeys) return false;
+      const strippedUpper = clean.replace(/^models\//i, '').toUpperCase();
+      for (const [k, v] of catalog.modelKeys.entries()) {
+        if (v === null && String(k).trim().replace(/^models\//i, '').toUpperCase() === strippedUpper) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const matchesRecoveredWorkerSignal = (raw) => {
+      const clean = normalizeRawModelKey(raw);
+      if (!clean || !execMeta?.hasPlanExecute) return false;
+      if (isConflictingModelKey(clean)) return false;
+      const strippedUpper = clean.replace(/^models\//i, '').toUpperCase();
+      if (
+        execMeta.recoveredFromWorker &&
+        execMeta.rawModelName &&
+        clean.toLowerCase() === normalizeRawModelKey(execMeta.rawModelName).toLowerCase()
+      ) {
+        return true;
+      }
+      if (typeof execMeta.executionModelEnum === 'number' && Number.isFinite(execMeta.executionModelEnum)) {
+        const enumId = execMeta.executionModelEnum;
+        const placeholderShort = enumId >= 1000 ? `MODEL_PLACEHOLDER_M${enumId - 1000}` : null;
+        const placeholderExact = `MODEL_PLACEHOLDER_M${enumId}`;
+        if (strippedUpper === placeholderExact || (placeholderShort && strippedUpper === placeholderShort)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const transcriptResolvedInfo = transcriptRaw ? resolveLive(transcriptRaw) : null;
+    const conflictingTranscriptKey = Boolean(transcriptRaw && isConflictingModelKey(transcriptRaw));
+    const unresolvedNonWorkerTranscript = Boolean(
+      transcriptRaw && !transcriptResolvedInfo && !matchesRecoveredWorkerSignal(transcriptRaw)
+    );
+
+    // Check whether ANY step in the current turn newer than `execLastStep` logged a concrete
+    // non-executor planner (e.g. retired Opus at step 11 followed by Helium at step 12) or an
+    // unresolved retired alias, so older `execMeta` NEVER overwrites a newer planner turn!
+    const execPlannerResolved =
+      execMeta?.hasPlanExecute && execMeta?.plannerModelName
+        ? resolveLive(execMeta.plannerModelName)
+        : null;
+    const execPresetId = execPlannerResolved
+      ? (resolveOrchestratorModelInfo(execPlannerResolved, dynamicFamilies, { allowCustomPlanner: true })?.id || null)
+      : null;
+    const execPlannerUnresolved = Boolean(
+      execMeta?.hasPlanExecute && execMeta?.plannerModelName && !execPlannerResolved
+    );
+    let newerTurnNonExecutorRaw = null;
+    const turnHistory = Array.isArray(parsed?.turnModelHistory) ? parsed.turnModelHistory : [];
+    if (execMeta && execLastStep >= 0 && turnHistory.length > 0 && !transcriptModelFromEarlierTurn) {
+      for (let i = turnHistory.length - 1; i >= 0; i -= 1) {
+        const entry = turnHistory[i];
+        if (!entry || typeof entry.stepIdx !== 'number' || entry.stepIdx <= execLastStep) break;
+        const candRaw = normalizeRawModelKey(entry.model);
+        if (!candRaw || matchesRecoveredWorkerSignal(candRaw)) continue;
+        const candInfo = resolveLive(candRaw);
+        if (!candInfo) {
+          newerTurnNonExecutorRaw = candRaw;
+          break;
+        }
+        if (isOrchestratorExecutorModel(candInfo, dynamicFamilies)) continue;
+        // Same preset ID matching covering `execMeta` (e.g. repeated `gemini-pro-orchestrator`
+        // step while `execMeta` explicitly names underlying Carbon High or an unresolved planner)
+        // does NOT shadow `execMeta`, whereas a DIFFERENT known preset (e.g. retired Neon preset)
+        // or any concrete base model (Opus) DOES!
+        if (
+          candInfo.familyId === 'orchestrator' &&
+          (execPlannerUnresolved || (execPresetId && candInfo.id === execPresetId))
+        ) {
+          continue;
+        }
+        newerTurnNonExecutorRaw = candRaw;
+        break;
+      }
+    }
+    const newerNonExecutorTranscriptModel = Boolean(
+      newerTurnNonExecutorRaw ||
+      (detectedModelNewerThanExecMeta &&
+        transcriptRaw &&
+        !matchesRecoveredWorkerSignal(transcriptRaw) &&
+        (!transcriptResolvedInfo ||
+          (!isOrchestratorExecutorModel(transcriptResolvedInfo, dynamicFamilies) &&
+            !(
+              transcriptResolvedInfo.familyId === 'orchestrator' &&
+              (execPlannerUnresolved || (execPresetId && transcriptResolvedInfo.id === execPresetId))
+            ))))
+    );
+    const transcriptBlocksOldExecRecovery = Boolean(
+      conflictingTranscriptKey || unresolvedNonWorkerTranscript || newerNonExecutorTranscriptModel
+    );
+    const rawMatchesWorkerPlaceholder = Boolean(
+      isOrchestratorActive &&
+      !rawDetectedInfo &&
+      !conflictingTranscriptKey &&
+      !unresolvedNonWorkerTranscript &&
+      matchesRecoveredWorkerSignal(authoritativeRaw)
+    );
+    const rawIsExecutorSignal = Boolean(
+      isOrchestratorActive &&
+      (rawMatchesWorkerPlaceholder || (rawDetectedInfo && isOrchestratorExecutorModel(rawDetectedInfo, dynamicFamilies)))
+    );
+    const hookSwitchedToNonExecutor = Boolean(hookSwitchedAfterTranscript && !rawIsExecutorSignal);
+
+    const execPlannerTrusted = Boolean(
+      execMetaCoversLatestTurn &&
+      execMeta?.hasPlanExecute &&
+      execMeta?.plannerModelName &&
+      !transcriptBlocksOldExecRecovery &&
+      (execMeta?.hasAuthoritativeNonWorkerEnum || !isInternalOrchestratorWorkerModel(execMeta.plannerModelName, dynamicFamilies))
+    );
+
     let detectedInfo = rawDetectedInfo;
-    if (isOrchestratorActive && rawDetectedInfo && rawDetectedInfo.familyId !== 'orchestrator') {
-      const rawIsExecutor = isOrchestratorExecutorModel(rawDetectedInfo);
+    const recoveredWorkerExecMeta = Boolean(
+      isOrchestratorActive &&
+      execMetaCoversLatestTurn &&
+      execMeta?.hasPlanExecute &&
+      execMeta?.recoveredFromWorker &&
+      execMeta?.plannerModelName &&
+      !transcriptBlocksOldExecRecovery &&
+      !isInternalOrchestratorWorkerModel(execMeta.plannerModelName, dynamicFamilies) &&
+      !hookSwitchedToNonExecutor
+    );
+    if (isOrchestratorActive && rawDetectedInfo && rawDetectedInfo.familyId === 'orchestrator') {
+      // Honor covering (or same-turn) authoritative `executor_metadata` when transcript logged
+      // the SAME preset ID (or when DB planner is unresolved), so a retired underlying Carbon
+      // planner or unresolved DB placeholder is NEVER skipped even if a text step bumped ahead of SQLite!
+      const sameTurnExecTrusted = Boolean(
+        execMetaInCurrentTurn &&
+        execMeta?.hasPlanExecute &&
+        execMeta?.plannerModelName &&
+        !transcriptBlocksOldExecRecovery &&
+        !hookSwitchedToNonExecutor &&
+        (execMeta?.hasAuthoritativeNonWorkerEnum || !isInternalOrchestratorWorkerModel(execMeta.plannerModelName, dynamicFamilies))
+      );
+      if (sameTurnExecTrusted) {
+        const execPlanner = resolveLive(execMeta.plannerModelName);
+        detectedInfo = execPlanner
+          ? (resolveOrchestratorModelInfo(execPlanner, dynamicFamilies, { allowCustomPlanner: true }) || null)
+          : null;
+      } else {
+        detectedInfo = resolveOrchestratorModelInfo(rawDetectedInfo, dynamicFamilies) || rawDetectedInfo;
+      }
+    } else if (isOrchestratorActive && !rawDetectedInfo) {
+      if (recoveredWorkerExecMeta && matchesRecoveredWorkerSignal(authoritativeRaw)) {
+        const execPlanner = resolveLive(execMeta.plannerModelName);
+        if (execPlanner) {
+          detectedInfo =
+            resolveOrchestratorModelInfo(execPlanner, dynamicFamilies, { allowCustomPlanner: true }) ||
+            null;
+        }
+      } else if (rawMatchesWorkerPlaceholder && newerTurnNonExecutorRaw) {
+        // Live/retired concrete planner newer than `execMeta` (e.g. Opus tool step) followed by an
+        // M669 worker hook: resolve from that newer planner instead of failing closed!
+        const newerPlanner = resolveLive(newerTurnNonExecutorRaw);
+        detectedInfo = newerPlanner
+          ? (resolveOrchestratorModelInfo(newerPlanner, dynamicFamilies, { allowCustomPlanner: true }) || null)
+          : null;
+      } else if (
+        workerBoundaryHit &&
+        execMeta?.hasPlanExecute &&
+        (!authoritativeRaw || isInternalOrchestratorWorkerModel(authoritativeRaw, dynamicFamilies))
+      ) {
+        // Worker-only turn with no transcript step.model (or stale earlier-turn transcript stripped):
+        // surface clean display-only Orchestrator and fail closed without leaking desiredModel.
+        detectedInfo = resolveOrchestratorModelInfo(
+          { id: execMeta.rawModelName || 'worker' },
+          dynamicFamilies,
+          { allowCustomPlanner: false }
+        );
+      }
+    } else if (isOrchestratorActive && rawDetectedInfo && rawDetectedInfo.familyId !== 'orchestrator') {
+      const rawIsExecutor = rawIsExecutorSignal;
       let plannerInfo = rawDetectedInfo;
       let plannerConfirmed = !rawIsExecutor;
       let plannerFailedClosed = false;
 
+      const sameTurnPresetHookNeedsExecCheck = Boolean(
+        rawIsExecutor &&
+        execMetaInCurrentTurn &&
+        execMeta?.hasPlanExecute &&
+        execMeta?.plannerModelName &&
+        !transcriptBlocksOldExecRecovery &&
+        (execMeta?.hasAuthoritativeNonWorkerEnum || !isInternalOrchestratorWorkerModel(execMeta.plannerModelName, dynamicFamilies)) &&
+        (execPlannerUnresolved ||
+          (transcriptResolvedInfo?.familyId === 'orchestrator' && execPresetId && transcriptResolvedInfo.id === execPresetId))
+      );
+
       if (
-        execMetaCoversLatestTurn &&
-        execMeta.hasPlanExecute &&
-        execMeta.plannerModelName &&
+        (execPlannerTrusted || sameTurnPresetHookNeedsExecCheck) &&
+        (!detectedModelNewerThanExecMeta || rawIsExecutor) &&
         (!hookSwitchedAfterTranscript || rawIsExecutor)
       ) {
         const execPlanner = resolveLive(execMeta.plannerModelName);
@@ -4191,7 +4638,35 @@ export class BrainScanner {
         }
       } else if (rawIsExecutor) {
         const seenCandidates = new Set([normalizeRawModelKey(authoritativeRaw)]);
-        for (const rawCand of [parsed?.turnFirstModelRaw, parsed?.prevTurnFirstModelRaw]) {
+        // When `executor_metadata` explicitly stopped at a nameless authoritative non-worker
+        // planner row (`namelessPlanner`), NEVER fall back to an earlier same-turn `turnFirstModelRaw`!
+        // Otherwise walk `turnModelHistory` newest -> oldest so a newer planner (e.g. Opus before
+        // Helium) beats an older Carbon even when SQLite `executor_metadata` is truncated/absent.
+        const fallbackExecPlanner =
+          !workerBoundaryHit &&
+          !transcriptBlocksOldExecRecovery &&
+          execMeta?.hasPlanExecute &&
+          execMeta?.plannerModelName &&
+          (execMeta?.hasAuthoritativeNonWorkerEnum || !isInternalOrchestratorWorkerModel(execMeta.plannerModelName, dynamicFamilies))
+            ? execMeta.plannerModelName
+            : null;
+        const recentTurnHistoryRaws =
+          !transcriptModelFromEarlierTurn && !execMeta?.namelessPlanner && turnHistory.length > 0
+            ? [...turnHistory].reverse().map((e) => e?.model)
+            : [];
+        const candidateRaws = execMeta?.namelessPlanner
+          ? [newerTurnNonExecutorRaw]
+          : workerBoundaryHit
+            ? [newerTurnNonExecutorRaw, hookSwitchedAfterTranscript ? transcriptRaw : null, ...recentTurnHistoryRaws, parsed?.turnFirstModelRaw]
+            : [
+                newerTurnNonExecutorRaw,
+                hookSwitchedAfterTranscript ? transcriptRaw : null,
+                ...recentTurnHistoryRaws,
+                parsed?.turnFirstModelRaw,
+                parsed?.prevTurnFirstModelRaw,
+                fallbackExecPlanner,
+              ];
+        for (const rawCand of candidateRaws) {
           const cand = normalizeRawModelKey(rawCand);
           if (!cand || seenCandidates.has(cand)) continue;
           seenCandidates.add(cand);
@@ -4200,7 +4675,7 @@ export class BrainScanner {
             plannerFailedClosed = true;
             break;
           }
-          if (!isOrchestratorExecutorModel(candidateInfo)) {
+          if (!isOrchestratorExecutorModel(candidateInfo, dynamicFamilies)) {
             plannerInfo = candidateInfo;
             plannerConfirmed = true;
             break;
@@ -4217,6 +4692,27 @@ export class BrainScanner {
       }
     }
 
+    if (
+      detectedInfo &&
+      !execMeta?.hasAuthoritativeNonWorkerEnum &&
+      isInternalOrchestratorWorkerModel(detectedInfo, dynamicFamilies)
+    ) {
+      detectedInfo = null;
+    }
+
+    // Preserve Desktop's native Orchestrator configuration via non-`--as-user` wakeup
+    // (`agentapi send-message --title=Antigravity`, which leaves Desktop's exact planner +
+    // `planExecuteConfig` 100% untouched across Desktop, Official App, and Levity) whenever
+    // the latest recorded `executor_metadata` turn ALREADY ran in Orchestrator and no
+    // unexecuted non-executor hook switch or explicit mobile switch is pending.
+    const preserveDesktopOrchestrator = Boolean(
+      isOrchestratorActive &&
+      execMeta?.hasPlanExecute &&
+      !hookSwitchedToNonExecutor &&
+      detectedInfo?.familyId === 'orchestrator' &&
+      Boolean(detectedInfo?.id || detectedInfo?.orchestratorPlannerModelId)
+    );
+
     // Always prioritize Desktop's real running model (even if unresolved/retired) over stale local preferences;
     // fall back to savedMeta.desiredModel ONLY when a newly created session has not yet observed any model.
     const fallbackCreatedInfo = hasDetectedModelSignal
@@ -4229,7 +4725,11 @@ export class BrainScanner {
       currentModelDisplay: effective?.displayName || null,
       currentModelShort: effective?.shortLabel || null,
       isCustomOrchestrator: Boolean(effective?.isCustomOrchestrator),
-      orchestratorPlannerModelId: effective?.orchestratorPlannerModelId || null,
+      preserveDesktopOrchestrator,
+      orchestratorPlannerModelId:
+        effective?.orchestratorPlannerModelId ||
+        (effective?.familyId === 'orchestrator' ? effective.id : null) ||
+        null,
       sessionMode: savedMeta?.sessionMode || parsed.detectedMode || 'agent',
     };
   }
@@ -4980,6 +5480,7 @@ export class BrainScanner {
         currentModelDisplay: modelAndMode.currentModelDisplay,
         currentModelShort: modelAndMode.currentModelShort,
         isCustomOrchestrator: modelAndMode.isCustomOrchestrator,
+        preserveDesktopOrchestrator: modelAndMode.preserveDesktopOrchestrator,
         orchestratorPlannerModelId: modelAndMode.orchestratorPlannerModelId,
         sessionMode: modelAndMode.sessionMode,
         pendingInteraction,

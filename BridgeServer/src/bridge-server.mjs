@@ -1170,6 +1170,7 @@ export class BridgeServer {
       convDir,
       detectedModelId,
       isCustomOrchestrator,
+      preserveDesktopOrchestrator,
       orchestratorPlannerModelId,
       hasPendingBackgroundTasks,
       notFullyIdle,
@@ -1229,6 +1230,7 @@ export class BridgeServer {
       convDir,
       detectedModelId,
       isCustomOrchestrator,
+      preserveDesktopOrchestrator,
       orchestratorPlannerModelId,
       hasPendingBackgroundTasks,
       notFullyIdle,
@@ -1722,11 +1724,21 @@ export class BridgeServer {
     }
     // Interactive ask_question replies without an explicit model override must never get deadlocked
     // because the session's previous model later retired or the live model catalog is temporarily offline.
+    // Explicitly pass the live session model (including `gemini-pro-orchestrator*`) when available so
+    // `agentapi --as-user` never resets Orchestrator sessions back to the default plain model; only
+    // omit `--model=` for custom planners or unavailable models while retaining sidecar protections.
     if (allowInteractiveFallback && !override) {
+      if (detail?.isCustomOrchestrator) {
+        return this.agentController?.isSidecarRuntime?.()
+          ? { model: null, preserveAsUser: true }
+          : { model: null };
+      }
       if (ids?.length && detail?.currentModelId && ids.includes(detail.currentModelId)) {
         return { model: detail.currentModelId };
       }
-      return { model: null };
+      return this.agentController?.isSidecarRuntime?.()
+        ? { model: null, preserveAsUser: true }
+        : { model: null };
     }
     // Even a matching display name can hide a retired internal model key.
     // Explicitly bind the same public model ID on the FIRST delivery, never retry
@@ -1734,18 +1746,32 @@ export class BridgeServer {
     if (!ids?.length) {
       return fail(503, 'MODEL_CATALOG_UNAVAILABLE', '暂时无法获取桌面端可用模型，消息未发送。请刷新后重试。');
     }
-    // Custom Desktop Orchestrator combinations (e.g. Claude Opus 5.5 planner + Helium executor)
-    // have no preset `gemini-pro-orchestrator*` CLI ID. When the user keeps the session model
-    // unchanged and the underlying planner model is still available, inherit Desktop natively
-    // via `--as-user` without `--model=` instead of blocking or downgrading out of Orchestrator.
-    if (!override && detail?.isCustomOrchestrator) {
-      if (detail.orchestratorPlannerModelId && ids.includes(detail.orchestratorPlannerModelId)) {
-        return { model: null, preserveAsUser: true };
+    // Active Desktop Orchestrator sessions (both native Carbon/Neon + Helium `planExecuteConfig`
+    // and custom planners such as Claude Opus 5.5 or Carbon Low) inherit Desktop natively via
+    // non-`--as-user` wakeup (`agentapi send-message --title=Antigravity` + PreInvocation hook)
+    // when the user keeps the session model unchanged (`!override`). Unlike bare `--as-user`
+    // (which resets to Antigravity's default plain Neon model and clears `planExecuteConfig`) or
+    // `--model=gemini-pro-orchestrator` (which downgrades Desktop's native config to legacy M667/M669),
+    // wakeup delivery leaves Desktop's exact planner, execution model, and prompt cache 100% intact
+    // across Desktop, Official Mobile App, and Levity!
+    if (!override && (detail?.isCustomOrchestrator || detail?.preserveDesktopOrchestrator)) {
+      const plannerId =
+        detail.orchestratorPlannerModelId ||
+        (detail?.isCustomOrchestrator ? null : detail.currentModelId);
+      const plannerOk = Boolean(plannerId && ids.includes(plannerId));
+      const presetOk = detail?.isCustomOrchestrator
+        ? true
+        : Boolean(detail.currentModelId && ids.includes(detail.currentModelId));
+      if (plannerOk && presetOk) {
+        return { model: null, inheritViaWakeup: true };
       }
       return fail(409, 'MESSAGE_MODEL_UNAVAILABLE', '当前模型不可用，消息未发送。请在模型面板重新选择，或在 Antigravity 中切换模型。');
     }
     const model = override || detail?.currentModelId;
     if (!model || !ids.includes(model)) {
+      return fail(409, 'MESSAGE_MODEL_UNAVAILABLE', '当前模型不可用，消息未发送。请在模型面板重新选择，或在 Antigravity 中切换模型。');
+    }
+    if (!override && detail?.orchestratorPlannerModelId && !ids.includes(detail.orchestratorPlannerModelId)) {
       return fail(409, 'MESSAGE_MODEL_UNAVAILABLE', '当前模型不可用，消息未发送。请在模型面板重新选择，或在 Antigravity 中切换模型。');
     }
     return { model };
@@ -3021,10 +3047,22 @@ export class BridgeServer {
                 };
               })
               .filter(Boolean);
-            const shouldUseAsUser = Boolean((activeQuestion && !activeQuestion.answeredOnMobile) || selection?.preserveAsUser);
+            const shouldUseAsUser = Boolean(
+              ((activeQuestion && !activeQuestion.answeredOnMobile) && !selection?.inheritViaWakeup) ||
+              selection?.preserveAsUser
+            );
             const afterStep = (model || shouldUseAsUser)
               ? (beforeDetail?.items ?? []).reduce((n, it) => !it.pending && it.stepIndex < 999000 ? Math.max(n, it.stepIndex) : n, -1)
               : null;
+            const preSendExecLastStep = beforeDetail?.convDir
+              ? (this.brainScanner.readAuthoritativeExecutorMeta?.(convId, beforeDetail.convDir, { includeStepsDb: false })?.lastStepIdx ?? -1)
+              : -1;
+            const modelSwitchAfterStep = Math.max(
+              typeof afterStep === 'number' ? afterStep : -1,
+              typeof beforeDetail?.lastTriggerStepIndex === 'number' ? beforeDetail.lastTriggerStepIndex : -1,
+              typeof beforeDetail?.lastAssistantStepIndex === 'number' ? beforeDetail.lastAssistantStepIndex : -1,
+              preSendExecLastStep
+            );
             this.metaStore.addPendingMessage(convId, {
               clientMessageId,
               text: effectivePendingText,
@@ -3041,11 +3079,12 @@ export class BridgeServer {
               asUser: shouldUseAsUser,
               model,
               preserveAsUser: Boolean(selection?.preserveAsUser),
+              inheritViaWakeup: Boolean(selection?.inheritViaWakeup),
             });
             lockOutcome = { ok: true, ambiguousTimeout: false };
             if (model && hasExplicitModelOverride) {
               this.brainScanner.recordExplicitMobileModelSend?.(convId, model, {
-                afterStep: typeof afterStep === 'number' ? afterStep : -1,
+                afterStep: modelSwitchAfterStep,
                 sentAtMs: sendStartedAt,
               });
             }

@@ -10363,18 +10363,25 @@ test('Orchestrator mode (plan_execute + executor_metadata): detects preset & cus
   };
   const makeExecutorMetadataBlob = ({
     lastStepIdx,
+    modelEnum = null,
     plannerModelName,
     hasPlanExecute,
+    executionModelEnum = 1559,
     emptyPlanExecute = false,
     include64BitVarint = false,
   }) => {
     const pcParts = [];
+    if (typeof modelEnum === 'number') {
+      pcParts.push(pbVarint(1, modelEnum));
+    }
     if (include64BitVarint) {
       // 9-byte 64-bit varint in an unrelated plannerConfig field (field 99) before field 60
       pcParts.push(pbVarint(99, 0x0102030405060708n));
     }
     if (plannerModelName) pcParts.push(pbBytes(28, plannerModelName));
-    if (hasPlanExecute) pcParts.push(pbBytes(60, emptyPlanExecute ? Buffer.alloc(0) : pbVarint(1, 1559)));
+    if (hasPlanExecute) {
+      pcParts.push(pbBytes(60, emptyPlanExecute ? Buffer.alloc(0) : pbVarint(1, executionModelEnum)));
+    }
     const cc = pbBytes(1, Buffer.concat(pcParts));
     return Buffer.concat([pbVarint(3, lastStepIdx), pbBytes(10, cc)]);
   };
@@ -10512,14 +10519,58 @@ test('Orchestrator mode (plan_execute + executor_metadata): detects preset & cus
   assert.equal(sum?.currentModelId, 'gemini-pro-orchestrator');
   assert.equal(sum?.currentModelShort, 'Orch · Carbon');
 
-  // Sending from Levity WITHOUT explicit override MUST pin `gemini-pro-orchestrator`, never plain Carbon!
+  // Sending from Levity WITHOUT explicit override on an active Desktop Orchestrator session
+  // MUST use non-`--as-user` wakeup (`--title=Antigravity`) so Desktop's exact native planner +
+  // `planExecuteConfig` and prompt cache stay 100% untouched across Desktop, Official App, and Levity,
+  // while still failing closed if either the preset or underlying planner retires!
   const sendOrch = await fetch(`${base}/conversations/${convId}/messages`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ clientMessageId: 'orch-carbon-1', text: '继续推进' }),
   });
   assert.equal(sendOrch.status, 200);
+  assert.deepEqual(
+    sentCalls.at(-1).slice(0, 3),
+    ['send-message', '--title=Antigravity', convId],
+    'Active Desktop Orchestrator must inherit via non-as-user wakeup so Desktop & Official App stay 100% intact'
+  );
+  const orchDetailJson = await (await fetch(`${base}/conversations/${convId}`, { headers })).json();
+  assert.equal('preserveDesktopOrchestrator' in orchDetailJson.detail, false);
+  // Drain PreInvocation hook queue (simulating Antigravity accepting the wakeup) before subsequent `--as-user` sends
+  metaStore.dequeueHookInjections(convId);
+
+  // Removing underlying Carbon High from live catalog must still fail closed (409)!
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-4-carbon-high');
+  const sendOrchPlannerRetired = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-carbon-retired-planner', text: '底层碳模型下线' }),
+  });
+  assert.equal(sendOrchPlannerRetired.status, 409);
+  assert.equal((await sendOrchPlannerRetired.json()).code, 'MESSAGE_MODEL_UNAVAILABLE');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // When Desktop ONLY toggled `plan_execute:true` in annotations after a plain non-Orchestrator turn
+  // (no Orchestrator executor_metadata row yet), Levity MUST explicitly pin `--model=gemini-pro-orchestrator`.
+  const preToggleSec = Math.floor(Date.now() / 1000) + 2;
+  writeConvDb([{ idx: 0, lastStepIdx: 3, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: false }]);
+  writeFileSync(annPath, 'title:"组队轨迹"\nmarked_as_unread:false\nplan_execute:false\n', 'utf-8');
+  await scanner.getConversationDetail(convId);
+  writeFileSync(annPath, 'title:"组队轨迹"\nmarked_as_unread:false\nplan_execute:true\n', 'utf-8');
+  utimesSync(annPath, preToggleSec, preToggleSec);
+  const sendAnnOnlyOrch = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-ann-only-1', text: '刚切开编排尚未跑首轮' }),
+  });
+  assert.equal(sendAnnOnlyOrch.status, 200);
   assert.equal(sentCalls.at(-1)[2], '--model=gemini-pro-orchestrator');
+  // Restore Orchestrator executor_metadata for step 2b below
+  writeConvDb([
+    { idx: 0, lastStepIdx: 1, plannerModelName: 'gemini-4-neon-xhigh', hasPlanExecute: false },
+    { idx: 1, lastStepIdx: 3, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, emptyPlanExecute: true, include64BitVarint: true },
+  ]);
 
   // 2b. Desktop toggles Orchestrator OFF (`plan_execute:false`) after a completed Orchestrator turn:
   //     must immediately revert to plain Carbon so mobile does NOT force Orchestrator back ON!
@@ -10675,9 +10726,9 @@ test('Orchestrator mode (plan_execute + executor_metadata): detects preset & cus
     headers,
     body: JSON.stringify({ clientMessageId: 'orch-custom-fail', text: '会失败的发送', attachments: [uploadId] }),
   });
-  assert.equal(failCustom.status, 504, 'preserveAsUser failure must classify as 504 SEND_OUTCOME_AMBIGUOUS and never fall back');
+  assert.equal(failCustom.status, 504, 'inheritViaWakeup failure must classify as 504 SEND_OUTCOME_AMBIGUOUS');
   assert.equal((await failCustom.json()).code, 'SEND_OUTCOME_AMBIGUOUS');
-  assert.deepEqual(metaStore.peekHookInjections(convId), [], 'preserveAsUser must never enqueue legacy hook wakeup');
+  assert.deepEqual(metaStore.peekHookInjections(convId), [], 'Failed inheritViaWakeup send must clean up its queued hook injection');
   assert.ok(metaStore.getStagedUpload(uploadId), 'Staged upload must stay intact after failed send');
   // Retry with same text/attachment under new clientMessageId (even switching `{id}` <-> string form) is blocked by uncertainSends!
   const dupRetry = await fetch(`${base}/conversations/${convId}/messages`, {
@@ -10696,8 +10747,22 @@ test('Orchestrator mode (plan_execute + executor_metadata): detects preset & cus
   });
   assert.equal(sendCustom.status, 200);
   const customArgs = sentCalls.at(-1);
-  assert.deepEqual(customArgs.slice(0, 3), ['send-message', '--as-user', convId], 'Custom Orchestrator must omit --model to inherit Desktop natively');
+  assert.deepEqual(
+    customArgs.slice(0, 3),
+    ['send-message', '--title=Antigravity', convId],
+    'Custom Orchestrator must inherit Desktop natively via non-as-user wakeup (bare --as-user resets to plain Neon)'
+  );
   assert.equal(metaStore.getStagedUpload(uploadId), null, 'Staged upload must be consumed after 200 acceptance');
+  // Switching to explicit `--as-user --model=` while wakeup hook injection is still pending must fail closed (409 PREVIOUS_SEND_PENDING),
+  // then succeed once PreInvocation drains the hook queue!
+  const sendPendingConflict = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-custom-pending-conflict', text: '切模型冲突', model: 'gemini-pro-orchestrator-neon' }),
+  });
+  assert.equal(sendPendingConflict.status, 409);
+  assert.equal((await sendPendingConflict.json()).code, 'PREVIOUS_SEND_PENDING');
+  metaStore.dequeueHookInjections(convId);
 
   // Removing the Orchestrator family from live catalog must fail closed (409) even if Opus itself remains available!
   activeConfigs = liveConfigs.filter((c) => !c.modelId.startsWith('gemini-pro-orchestrator'));
@@ -10779,6 +10844,999 @@ test('Orchestrator mode (plan_execute + executor_metadata): detects preset & cus
   scanner.recordExplicitMobileModelSend(convId, 'gemini-4-neon-xhigh', { afterStep: 1, sentAtMs: Date.now() + 10 });
   det = await scanner.getConversationDetail(convId);
   assert.equal(det.currentModelId, 'claude-opus-5-5-high', 'Older out-of-order completion must not overwrite newer mobile selection');
+
+  // 8. Internal Orchestrator worker (`gemini-flash-worker-agy` / M669) and enum-matched execution sub-steps:
+  // (a) Real-world multi-row execute phase (`1669 === 1669`) backtracks within the same execution regime
+  //     to the true planner row (`1667 !== 1669`, `gemini-pro-orchestrator`), keeping latest `lastStepIdx`
+  //     and allowing seamless follow-up sends without false 409 `MESSAGE_MODEL_UNAVAILABLE`.
+  scanner.recentMobileModelSends.delete(convId);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+  writeFileSync(annPath, 'title:"组队轨迹"\nmarked_as_unread:false\nplan_execute:true\n', 'utf-8');
+  writeTranscript([
+    { step_index: 500, type: 'USER_INPUT', created_at: '2026-12-29T07:20:00Z', content: '继续开发' },
+    { step_index: 511, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T07:20:10Z', content: '开始执行。' },
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T07:38:00Z', content: '再看下状态' },
+    { step_index: 837, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T07:38:51Z', content: '' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T07:39:39Z', content: '已就位。' },
+  ]);
+  writeConvDb([
+    { idx: 14, lastStepIdx: 229, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 21, lastStepIdx: 511, modelEnum: 1667, plannerModelName: 'gemini-pro-orchestrator', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 22, lastStepIdx: 661, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 25, lastStepIdx: 837, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 26, lastStepIdx: 843, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator');
+  assert.equal(det.currentModelDisplay, 'Orchestrator (Carbon)');
+  assert.equal(det.currentModelShort, 'Orch · Carbon');
+  assert.equal(det.isCustomOrchestrator, false);
+  const sendAfterWorker = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-worker-recover-1', text: '这个域名怎么是一串数字' }),
+  });
+  assert.equal(sendAfterWorker.status, 200, 'Internal worker step must NOT trigger false 409 MESSAGE_MODEL_UNAVAILABLE');
+  assert.deepEqual(sentCalls.at(-1).slice(0, 3), ['send-message', '--title=Antigravity', convId]);
+  metaStore.dequeueHookInjections(convId);
+
+  // (b) In-flight worker turn (transcript step 845 > execMeta.lastStepIdx 843) STILL preserves planner cleanly.
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T07:38:00Z', content: '上一轮' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T07:39:39Z', content: '上一轮完成。' },
+    { step_index: 844, type: 'USER_INPUT', created_at: '2026-12-29T07:40:00Z', content: '新回合进行中' },
+    { step_index: 845, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T07:40:05Z', content: '' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator');
+  assert.equal(det.currentModelShort, 'Orch · Carbon');
+
+  // (c) Raw unresolved `MODEL_PLACEHOLDER_M669` in transcript recovers via backtracked `executor_metadata`.
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T07:38:00Z', content: '占位符子步骤' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'MODEL_PLACEHOLDER_M669', created_at: '2026-12-29T07:39:39Z', content: '完成。' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator');
+  assert.equal(det.currentModelShort, 'Orch · Carbon');
+
+  // (d) Desktop native `M427 + M556` offloading an execute row to `1556 === 1556` (`gemini-helium-xhigh`)
+  //     backtracks to Carbon High (`1427 !== 1556`) instead of flipping to custom `Orchestrator · Helium`.
+  writeTranscript([
+    { step_index: 10, type: 'USER_INPUT', created_at: '2026-12-29T08:10:00Z', content: '桌面新版编排' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:10:20Z', content: '执行完成。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1556 },
+    { idx: 1, lastStepIdx: 14, modelEnum: 1556, plannerModelName: 'gemini-helium-xhigh', hasPlanExecute: true, executionModelEnum: 1556 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator');
+  assert.equal(det.currentModelDisplay, 'Orchestrator (Carbon)');
+  assert.equal(det.isCustomOrchestrator, false);
+
+  // (e) Worker-only rows MUST stop at execution-regime boundary (`1559 !== 1669`) and NEVER leak
+  //     `Orchestrator · gemini-flash-worker-agy` or promote an internal worker to `isCustomOrchestrator`.
+  writeTranscript([
+    { step_index: 10, type: 'USER_INPUT', created_at: '2026-12-29T08:12:00Z', content: '跨体系边界' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:12:10Z', content: '子步骤。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 14, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null);
+  assert.equal(det.currentModelDisplay, 'Orchestrator');
+  assert.equal(det.isCustomOrchestrator, false);
+  const sendWorkerOnlyBoundary = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-worker-only-failclosed', text: '无主模型应拒绝' }),
+  });
+  assert.equal(sendWorkerOnlyBoundary.status, 409);
+  assert.equal((await sendWorkerOnlyBoundary.json()).code, 'MESSAGE_MODEL_UNAVAILABLE');
+
+  // (f) Anti-castration: custom Orchestrator where user intentionally uses Helium as BOTH planner and executor
+  //     (`1559 === 1559` across the entire span with no earlier planner) STILL stays honored!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:15:00Z', content: '双 Helium 编排' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:15:05Z', content: '完成。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 1, modelEnum: 1559, plannerModelName: 'gemini-helium-xhigh', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelDisplay, 'Orchestrator · Helium (XHigh)');
+  assert.equal(det.isCustomOrchestrator, true);
+
+  // 9. Codex Round-1 audit regressions (P1 #1-#6 & P2 #7-#9):
+  // (9a / P1 #1) New-turn explicit switch from Carbon+Helium -> Double-Helium (`1559 === 1559`)
+  //     must NOT be overwritten by the previous turn's Carbon row!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:16:00Z', content: '第一轮 Carbon' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:16:05Z', content: '完成。' },
+    { step_index: 15, type: 'USER_INPUT', created_at: '2026-12-29T08:17:00Z', content: '第二轮切双 Helium' },
+    { step_index: 20, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:17:05Z', content: '双 Helium 完成。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 20, modelEnum: 1559, plannerModelName: 'gemini-helium-xhigh', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelDisplay, 'Orchestrator · Helium (XHigh)', 'New-turn Double-Helium must not be overwritten by previous turn Carbon');
+  assert.equal(det.isCustomOrchestrator, true);
+  assert.equal(det.orchestratorPlannerModelId, 'gemini-helium-xhigh');
+
+  // (9b / P1 #2) Execution-regime boundary (`1559 -> 1669`) with older `prevTurnFirstModelRaw = Carbon`
+  //     OR with no transcript step.model + stale `desiredModel` MUST fail closed and never leak Carbon or desiredModel!
+  metaStore.setConversationSettings(convId, { model: 'gemini-4-neon-xhigh' });
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:18:00Z', content: '旧体系 Carbon' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:18:05Z', content: '旧完成。' },
+    { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-29T08:19:00Z', content: '跨体系 worker-only' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:19:05Z', content: '跨体系子步。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 14, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'prevTurnFirstModelRaw must NOT bypass execution-regime workerOnly boundary');
+  assert.equal(det.currentModelDisplay, 'Orchestrator');
+  assert.equal(det.isCustomOrchestrator, false);
+
+  writeTranscript([
+    { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-29T08:19:30Z', content: '无 step.model 的 worker-only' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'workerOnly without transcript step.model must NOT fall back to stale desiredModel');
+  assert.equal(det.currentModelDisplay, 'Orchestrator');
+  metaStore.setConversationSettings(convId, { model: 'inherit' });
+
+  // (9c / P1 #3) Unresolved/retired placeholder (`MODEL_ALIAS_RETIRED`) in a newer tool-only step
+  //     (or mismatched against M669 worker) MUST fail closed (409), never recover previous planner!
+  writeConvDb([
+    { idx: 21, lastStepIdx: 511, modelEnum: 1667, plannerModelName: 'gemini-pro-orchestrator', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 26, lastStepIdx: 843, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:20:00Z', content: '未知退役占位符' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'MODEL_ALIAS_RETIRED', created_at: '2026-12-29T08:20:05Z', content: '完成。' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Non-matching unresolved alias must NOT be recovered by worker backtrack');
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:20:00Z', content: '更新的工具步退役占位符' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:20:05Z', content: '已就位。' },
+    { step_index: 844, type: 'PLANNER_RESPONSE', model: 'MODEL_ALIAS_RETIRED', created_at: '2026-12-29T08:20:10Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a' } }] },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Newer tool-only unresolved model step past execLastStep must fail closed');
+
+  // (9d / P1 #4) Direct preset ID (`gemini-pro-orchestrator` or `MODEL_PLACEHOLDER_M667`) in transcript
+  //     must populate `orchestratorPlannerModelId` and succeed (200), not false-409!
+  writeConvDb([
+    { idx: 21, lastStepIdx: 511, modelEnum: 1667, plannerModelName: 'gemini-pro-orchestrator', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 500, type: 'USER_INPUT', created_at: '2026-12-29T08:21:00Z', content: '直接预设 ID' },
+    { step_index: 511, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T08:21:05Z', content: '好的。' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator');
+  assert.equal(det.orchestratorPlannerModelId, 'gemini-pro-orchestrator');
+  const sendDirectPreset = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-direct-preset-1', text: '继续预设会话' }),
+  });
+  assert.equal(sendDirectPreset.status, 200, 'Direct gemini-pro-orchestrator transcript must NOT false-409');
+  assert.deepEqual(sentCalls.at(-1).slice(0, 3), ['send-message', '--title=Antigravity', convId]);
+  metaStore.dequeueHookInjections(convId);
+
+  // (9e / P1 #5) Retiring a single Orchestrator preset (`gemini-pro-orchestrator`) while keeping
+  //     `gemini-pro-orchestrator-neon` and `gemini-4-carbon-high` must fail closed (409), never bypass via custom!
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T08:22:00Z', content: '单预设退役测试' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:22:05Z', content: '收到。' },
+  ]);
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-pro-orchestrator');
+  await quotaMonitor.readMessageModelIds();
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null);
+  assert.equal(det.isCustomOrchestrator, false, 'Retired Carbon Orchestrator preset must NOT morph into custom');
+  const sendRetiredPreset = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-single-preset-retired', text: 'Carbon 编排已下线' }),
+  });
+  assert.equal(sendRetiredPreset.status, 409);
+  assert.equal((await sendRetiredPreset.json()).code, 'MESSAGE_MODEL_UNAVAILABLE');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (9f / P1 #6) Newer executor hook (>2s after transcript) must keep pinning `--model=gemini-pro-orchestrator`
+  //     and STILL enforce underlying Carbon High planner retirement!
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'gemini-helium-xhigh', toolName: 'run_command' });
+  const execHook = scanner.liveHooks.get(convId);
+  if (execHook) execHook.modelChangedAt = Date.parse('2026-12-29T08:25:00Z');
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator');
+  const sendAfterExecHook = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-exec-hook-preserve', text: '执行器 hook 后继续' }),
+  });
+  assert.equal(sendAfterExecHook.status, 200);
+  assert.deepEqual(sentCalls.at(-1).slice(0, 3), ['send-message', '--title=Antigravity', convId]);
+  metaStore.dequeueHookInjections(convId);
+  // Verify retired Carbon High STILL fails closed even with executor hook present!
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-4-carbon-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendRetiredWithHook = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-exec-hook-retired', text: '碳模型下线不可绕过' }),
+  });
+  assert.equal(sendRetiredWithHook.status, 409);
+  scanner.liveHooks.delete(convId);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (9g / P2 #7) Dynamic catalog selectable `*-worker-*` model (`my-worker-pro`) must NEVER be misclassified
+  //     as an internal worker even after DB caching!
+  activeConfigs = [
+    ...liveConfigs,
+    { label: 'My Worker Pro (High)', modelId: 'my-worker-pro', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M777' } },
+  ];
+  await quotaMonitor.readMessageModelIds();
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:26:00Z', content: '动态 worker 模型' },
+    { step_index: 12, type: 'PLANNER_RESPONSE', model: 'my-worker-pro', created_at: '2026-12-29T08:26:05Z', content: '完成。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 5, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 12, modelEnum: 1777, plannerModelName: 'my-worker-pro', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelDisplay, 'Orchestrator · My Worker Pro (High)');
+  assert.equal(det.isCustomOrchestrator, true);
+  assert.equal(det.orchestratorPlannerModelId, 'my-worker-pro');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (9h / P2 #9) Rapid mobile switch when SQLite `execMeta.lastStepIdx` is ahead of last visible item
+  //     must NOT prematurely clear `mobileSwitch` on the next poll!
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T08:27:00Z', content: '不可见尾部步骤' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:27:05Z', content: '可见回复。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 14, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  const sendSwitchInvisibleTail = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-invisible-tail-1', text: '切到 Neon', model: 'gemini-4-neon-xhigh' }),
+  });
+  assert.equal(sendSwitchInvisibleTail.status, 200);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-4-neon-xhigh', 'SQLite invisible tail steps must NOT clear mobileSwitch prematurely');
+
+  // (9i / P2 #8) Interactive ask_question fallback under Desktop Orchestrator on sidecar runtime
+  //     retains `preserveAsUser: true` so `PREVIOUS_SEND_PENDING` and no-wakeup-fallback stay enforced!
+  scanner.recentMobileModelSends.delete(convId);
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T08:27:00Z', content: '提问测试' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:27:05Z', content: '' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PreToolUse',
+    toolCall: { id: 'tc-orch-ask-9i', name: 'ask_question', args: { questions: [{ question: '选哪个？', options: ['A', 'B'] }] } },
+  });
+  const qDet = await scanner.getConversationDetail(convId);
+  assert.ok(qDet?.pendingInteraction?.id, 'Active ask_question must be detected');
+  metaStore.enqueueHookInjection(convId, { text: 'pending-old', clientMessageId: 'old-pending-1' });
+  const pendingInteractive = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      clientMessageId: 'orch-interactive-pending-1',
+      text: 'A',
+      answeringInteractionId: qDet.pendingInteraction.id,
+    }),
+  });
+  assert.equal(pendingInteractive.status, 409);
+  assert.equal((await pendingInteractive.json()).code, 'PREVIOUS_SEND_PENDING');
+  metaStore.dequeueHookInjections(convId);
+  scanner.liveHooks.delete(convId);
+
+  // 10. Codex Round-2 audit regressions (P1 #1-#5 & P2 #6-#8):
+  // (10a / R2 P1 #1) Retiring dynamic `my-worker-pro` (with authoritative non-worker enum 1777 !== 1559)
+  //     must NOT backtrack to Carbon and allow sending; must fail closed (409)!
+  activeConfigs = [
+    ...liveConfigs,
+    { label: 'My Worker Pro (High)', modelId: 'my-worker-pro', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M777' } },
+  ];
+  await quotaMonitor.readMessageModelIds();
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:30:00Z', content: '动态 worker 退役' },
+    { step_index: 12, type: 'PLANNER_RESPONSE', model: 'my-worker-pro', created_at: '2026-12-29T08:30:05Z', content: '完成。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 5, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 12, modelEnum: 1777, plannerModelName: 'my-worker-pro', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+  const sendRetiredWorkerPro = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r2-retired-worker-pro', text: 'my-worker-pro 已下线' }),
+  });
+  assert.equal(sendRetiredWorkerPro.status, 409, 'Retired my-worker-pro must NOT backtrack to Carbon and bypass 409');
+
+  // (10b / R2 P1 #2) Execution-regime boundary (`1559 -> 1669`) cannot be bypassed when Turn 2 omits
+  //     `step.model` (leaving Turn 1 Carbon in transcript) OR appends an in-flight worker tool step!
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 14, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:31:00Z', content: '旧 Carbon 回合' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:31:05Z', content: '旧完成。' },
+    { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-29T08:31:10Z', content: '新回合省略 model' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T08:31:15Z', content: '未写 model 字段。' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Omitted step.model in workerOnly turn must NOT leak earlier Carbon');
+  assert.equal(det.currentModelDisplay, 'Orchestrator');
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:31:00Z', content: '旧 Carbon 回合' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:31:05Z', content: '旧完成。' },
+    { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-29T08:31:10Z', content: '新回合跨边界' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:31:15Z', content: '' },
+    { step_index: 15, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:31:20Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/b' } }] },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'In-flight worker tool step past workerOnly execLastStep must NOT leak prevTurn Carbon');
+
+  // (10c / R2 P1 #3) Background heartbeat SYSTEM_MESSAGE between Carbon planner and Helium executor
+  //     within the SAME user turn must NOT break same-turn Helium backtrack!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:32:00Z', content: '同轮后台心跳' },
+    { step_index: 5, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:32:05Z', content: '' },
+    { step_index: 8, type: 'SYSTEM_MESSAGE', created_at: '2026-12-29T08:32:08Z', content: 'Background command is still running after 30s' },
+    { step_index: 12, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:32:12Z', content: '执行完。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 5, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 12, modelEnum: 1559, plannerModelName: 'gemini-helium-xhigh', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator', 'Background SYSTEM_MESSAGE must NOT turn same-turn Helium offload into custom Helium');
+  assert.equal(det.isCustomOrchestrator, false);
+
+  // (10d / R2 P1 #4) In-flight Helium tool step ahead of SQLite `execLastStep` with stale `plan_execute:false`
+  //     must stay in Carbon Orchestrator and NEVER silently downgrade to plain `--model=gemini-helium-xhigh`!
+  const staleOffSec2 = Math.floor((Date.now() - 240_000) / 1000);
+  writeFileSync(annPath, 'title:"旧关闭"\nplan_execute:false\n', 'utf-8');
+  utimesSync(annPath, staleOffSec2, staleOffSec2);
+  scanner.annPlanExecuteTrack.delete(annPath);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:33:00Z', content: '进行中 Helium 工具步' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:33:05Z', content: '规划中。' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:33:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/c' } }] },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator', 'In-flight Helium tool step ahead of SQLite must NOT drop Orchestrator');
+
+  // (10e / R2 P1 #5) Direct preset ID in transcript (`gemini-pro-orchestrator`) MUST still honor
+  //     covering SQLite `executor_metadata` naming a retired Carbon planner or unresolved placeholder!
+  writeFileSync(annPath, 'title:"组队轨迹"\nplan_execute:true\n', 'utf-8');
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T08:34:00Z', content: '直写预设但底层 Carbon 下线' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T08:34:05Z', content: '收到。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-4-carbon-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendPresetRetiredDbPlanner = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r2-preset-retired-db', text: '底层 Carbon 已退役' }),
+  });
+  assert.equal(sendPresetRetiredDbPlanner.status, 409, 'Direct preset transcript must still check retired DB planner');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (10f / R2 P2 #6 & #7) Conflicting M669 mapping fails closed, while normal newer M669 hook recovers cleanly!
+  writeConvDb([
+    { idx: 21, lastStepIdx: 511, modelEnum: 1667, plannerModelName: 'gemini-pro-orchestrator', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 26, lastStepIdx: 843, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:35:00Z', content: 'M669 hook 测试' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:35:05Z', content: '完成。' },
+  ]);
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'MODEL_PLACEHOLDER_M669', toolName: 'run_command' });
+  const m669Hook = scanner.liveHooks.get(convId);
+  if (m669Hook) m669Hook.modelChangedAt = Date.parse('2026-12-29T08:36:00Z');
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator', 'Newer MODEL_PLACEHOLDER_M669 hook must recover cleanly via backtracked execMeta');
+  scanner.liveHooks.delete(convId);
+
+  // Conflicting live catalog mapping for M669 (`modelKeys.get('MODEL_PLACEHOLDER_M669') === null`) must fail closed!
+  activeConfigs = [
+    ...liveConfigs,
+    { label: 'Conflict A', modelId: 'conflict-a', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M669' } },
+    { label: 'Conflict B', modelId: 'conflict-b', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M669' } },
+  ];
+  await quotaMonitor.readMessageModelIds();
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:35:00Z', content: '冲突映射' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'MODEL_PLACEHOLDER_M669', created_at: '2026-12-29T08:35:05Z', content: '冲突。' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Conflicting modelKeys mapping for M669 must fail closed');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (10g / R2 P2 #8) Interactive answer under retired single preset on sidecar runtime STILL keeps
+  //     `preserveAsUser: true` so `PREVIOUS_SEND_PENDING` stays enforced!
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T08:37:00Z', content: '退役预设下交互问答' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:37:05Z', content: '' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-pro-orchestrator');
+  await quotaMonitor.readMessageModelIds();
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PreToolUse',
+    toolCall: { id: 'tc-orch-ask-10g', name: 'ask_question', args: { questions: [{ question: '继续？', options: ['是', '否'] }] } },
+  });
+  const qDetRetired = await scanner.getConversationDetail(convId);
+  assert.ok(qDetRetired?.pendingInteraction?.id);
+  metaStore.enqueueHookInjection(convId, { text: 'pending-old-2', clientMessageId: 'old-pending-2' });
+  const pendingRetiredInteractive = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      clientMessageId: 'orch-r2-interactive-pending',
+      text: '是',
+      answeringInteractionId: qDetRetired.pendingInteraction.id,
+    }),
+  });
+  assert.equal(pendingRetiredInteractive.status, 409);
+  assert.equal((await pendingRetiredInteractive.json()).code, 'PREVIOUS_SEND_PENDING');
+  metaStore.dequeueHookInjections(convId);
+  scanner.liveHooks.delete(convId);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // 11. Codex Round-3 audit regressions (P1 #1-#5 & P2 #6):
+  // (11a / R3 P1 #1) Retired `my-worker-pro` (1777 !== 1559) followed by same-turn Helium offload (1559 === 1559)
+  //     must STOP at `my-worker-pro` and return 409, NEVER skip past it to earlier Carbon (1427)!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:40:00Z', content: '退役 worker-pro 后接 Helium' },
+    { step_index: 12, type: 'PLANNER_RESPONSE', model: 'my-worker-pro', created_at: '2026-12-29T08:40:05Z', content: '' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:40:08Z', content: '执行完。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 5, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 12, modelEnum: 1777, plannerModelName: 'my-worker-pro', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 2, lastStepIdx: 14, modelEnum: 1559, plannerModelName: 'gemini-helium-xhigh', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  const sendRetiredWorkerProHelium = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r3-worker-pro-helium', text: '不可跳过退役 my-worker-pro' }),
+  });
+  assert.equal(sendRetiredWorkerProHelium.status, 409, 'Helium offload after retired my-worker-pro must fail closed (409)');
+
+  // (11b / R3 P1 #2) Stale earlier-turn Carbon hook MUST NOT bypass `workerOnly` boundary when Turn 2 omits `step.model`!
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreInvocation', modelName: 'gemini-4-carbon-high' });
+  const staleTurn1Hook = scanner.liveHooks.get(convId);
+  if (staleTurn1Hook) staleTurn1Hook.modelChangedAt = Date.parse('2026-12-29T08:40:00Z');
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 14, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:40:00Z', content: '旧 Carbon 回合' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:40:05Z', content: '旧完成。' },
+    { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-29T08:41:00Z', content: '跨边界无 model' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T08:41:05Z', content: '无 model。' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Stale Carbon hook from earlier turn must NOT bypass workerOnly boundary');
+  scanner.liveHooks.delete(convId);
+
+  // (11c / R3 P1 #3) Background heartbeat SYSTEM_MESSAGE ahead of SQLite `execLastStep` followed by
+  //     in-flight Helium tool step (with stale `plan_execute:false`) MUST stay in Carbon Orchestrator!
+  const staleOffSec3 = Math.floor((Date.now() - 240_000) / 1000);
+  writeFileSync(annPath, 'title:"旧关闭"\nplan_execute:false\n', 'utf-8');
+  utimesSync(annPath, staleOffSec3, staleOffSec3);
+  scanner.annPlanExecuteTrack.delete(annPath);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:42:00Z', content: '心跳后 Helium 工具步' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:42:05Z', content: '规划中。' },
+    { step_index: 11, type: 'SYSTEM_MESSAGE', created_at: '2026-12-29T08:42:08Z', content: 'Background command is still running after 30s' },
+    { step_index: 12, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:42:10Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/d' } }] },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator', 'Heartbeat SYSTEM_MESSAGE ahead of SQLite must NOT drop Orchestrator');
+
+  // (11d / R3 P1 #4) Newer tool-only step with retired Opus ahead of SQLite Carbon row MUST fail closed (409)!
+  writeFileSync(annPath, 'title:"组队轨迹"\nplan_execute:true\n', 'utf-8');
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:43:00Z', content: '新工具步为已退役 Opus' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:43:05Z', content: '规划。' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-29T08:43:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/e' } }] },
+  ]);
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'claude-opus-5-5-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendNewerRetiredOpus = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r3-newer-retired-opus', text: '不可被旧 Carbon 覆盖' }),
+  });
+  assert.equal(sendNewerRetiredOpus.status, 409, 'Newer tool-only retired Opus step must NOT be overwritten by older SQLite Carbon');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (11e / R3 P1 #5) Newer tool-only unresolved `MODEL_ALIAS_RETIRED` followed by `MODEL_PLACEHOLDER_M669` hook MUST stay 409!
+  writeConvDb([
+    { idx: 21, lastStepIdx: 511, modelEnum: 1667, plannerModelName: 'gemini-pro-orchestrator', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 26, lastStepIdx: 843, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:44:00Z', content: '新工具步退役 alias 后接 M669 hook' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:44:05Z', content: '就位。' },
+    { step_index: 844, type: 'PLANNER_RESPONSE', model: 'MODEL_ALIAS_RETIRED', created_at: '2026-12-29T08:44:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/f' } }] },
+  ]);
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'MODEL_PLACEHOLDER_M669', toolName: 'run_command' });
+  const m669BypassHook = scanner.liveHooks.get(convId);
+  if (m669BypassHook) m669BypassHook.modelChangedAt = Date.parse('2026-12-29T08:45:00Z');
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'M669 hook must NOT bypass a newer unresolved MODEL_ALIAS_RETIRED transcript step');
+  scanner.liveHooks.delete(convId);
+
+  // (11f / R3 P2 #6) Prefixed / lowercase conflicting `models/model_placeholder_m669` MUST still fail closed!
+  activeConfigs = [
+    ...liveConfigs,
+    { label: 'Conflict A', modelId: 'conflict-a', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M669' } },
+    { label: 'Conflict B', modelId: 'conflict-b', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M669' } },
+  ];
+  await quotaMonitor.readMessageModelIds();
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:45:00Z', content: '前缀大小写冲突映射' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'models/model_placeholder_m669', created_at: '2026-12-29T08:45:05Z', content: '冲突。' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'models/ prefixed lowercase conflicting M669 must fail closed');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // 12. Codex Round-4 final edge-case regressions:
+  // (12a / R4 P1 #1) Nameless authoritative non-worker enum row (`1777 !== 1559`, plannerModelName absent)
+  //     must STOP backtracking instead of skipping past it to older Carbon!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:46:00Z', content: '无名非 worker 枚举' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:46:05Z', content: '执行。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 5, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 1, lastStepIdx: 12, modelEnum: 1777, plannerModelName: '', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 2, lastStepIdx: 14, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Nameless authoritative non-worker enum row must stop backtracking');
+
+  // (12b / R4 P1 #2) Text step without `step.model` after `workerOnly` (ahead of SQLite, missing annotation)
+  //     must NEVER resurrect stale `desiredModel`!
+  metaStore.setConversationSettings(convId, { model: 'gemini-4-neon-xhigh' });
+  const staleOffSec4 = Math.floor((Date.now() - 240_000) / 1000);
+  writeFileSync(annPath, 'title:"无编排注解"\nplan_execute:false\n', 'utf-8');
+  utimesSync(annPath, staleOffSec4, staleOffSec4);
+  scanner.annPlanExecuteTrack.delete(annPath);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 14, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-29T08:47:00Z', content: '无 model 正文步' },
+    { step_index: 16, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T08:47:05Z', content: '一段正文回复。' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Post-workerOnly text step without model must never fall back to desiredModel');
+  metaStore.setConversationSettings(convId, { model: 'inherit' });
+
+  // (12c / R4 P1 #3) Retired Opus tool step followed by Helium hook must STILL fail closed (409)!
+  writeFileSync(annPath, 'title:"组队轨迹"\nplan_execute:true\n', 'utf-8');
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:48:00Z', content: '退役 Opus 工具步后接 Helium hook' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:48:05Z', content: '旧规划。' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-29T08:48:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/g' } }] },
+  ]);
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'gemini-helium-xhigh', toolName: 'run_command' });
+  const opusHook = scanner.liveHooks.get(convId);
+  if (opusHook) opusHook.modelChangedAt = Date.parse('2026-12-29T08:49:00Z');
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'claude-opus-5-5-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendOpusThenHeliumHook = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r4-opus-helium-hook', text: '不可被 Helium hook 绕过' }),
+  });
+  assert.equal(sendOpusThenHeliumHook.status, 409, 'Retired Opus tool step followed by Helium hook must stay 409');
+  scanner.liveHooks.delete(convId);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (12d / R4 P1 #4) Same-turn direct preset ID tool step ahead of SQLite MUST still check retired DB Carbon!
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T08:50:00Z', content: '同轮预设工具步领先 SQLite' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T08:50:05Z', content: '规划中。' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T08:50:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/h' } }] },
+  ]);
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-4-carbon-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendPresetToolAhead = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r4-preset-tool-ahead', text: '底层 Carbon 已退役' }),
+  });
+  assert.equal(sendPresetToolAhead.status, 409, 'Direct preset tool step ahead of SQLite must still fail closed on retired DB Carbon');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (12e / R4 P2 #5 & #6) Non-conflicting M669 tool step ahead of SQLite recovers cleanly,
+  //     while conflicting M669 transcript cannot be bypassed by a later `gemini-flash-worker-agy` hook!
+  writeConvDb([
+    { idx: 21, lastStepIdx: 511, modelEnum: 1667, plannerModelName: 'gemini-pro-orchestrator', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 26, lastStepIdx: 843, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:51:00Z', content: 'M669 工具步领先一步' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T08:51:05Z', content: '就位。' },
+    { step_index: 844, type: 'PLANNER_RESPONSE', model: 'MODEL_PLACEHOLDER_M669', created_at: '2026-12-29T08:51:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/i' } }] },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, 'gemini-pro-orchestrator', 'Non-conflicting M669 tool step 1 step ahead of SQLite must recover cleanly');
+
+  activeConfigs = [
+    ...liveConfigs,
+    { label: 'Conflict A', modelId: 'conflict-a', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M669' } },
+    { label: 'Conflict B', modelId: 'conflict-b', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M669' } },
+  ];
+  await quotaMonitor.readMessageModelIds();
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:52:00Z', content: '冲突 M669 后接 worker hook' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'MODEL_PLACEHOLDER_M669', created_at: '2026-12-29T08:52:05Z', content: '冲突。' },
+  ]);
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'gemini-flash-worker-agy', toolName: 'run_command' });
+  const conflictWorkerHook = scanner.liveHooks.get(convId);
+  if (conflictWorkerHook) conflictWorkerHook.modelChangedAt = Date.parse('2026-12-29T08:53:00Z');
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Worker hook must NOT bypass conflicting M669 transcript key');
+  scanner.liveHooks.delete(convId);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // 13. Codex Round-5 final permutation regressions:
+  // (13a) Nameless authoritative non-worker enum row followed by Helium offload must fail closed (409),
+  //       NEVER promoting Helium to a custom planner!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:54:00Z', content: '无名枚举后接 Helium' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:54:05Z', content: '执行。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 5, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 12, modelEnum: 1777, plannerModelName: '', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 2, lastStepIdx: 14, modelEnum: 1559, plannerModelName: 'gemini-helium-xhigh', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null);
+  assert.equal(det.isCustomOrchestrator, false, 'Nameless planner followed by Helium must NOT promote Helium to custom');
+
+  // (13b) After a `workerOnly` turn omitting `step.model`, a new `USER_INPUT` at step 16 must NOT resurrect Turn 1 Carbon!
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 14, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:55:00Z', content: '旧 Carbon' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:55:05Z', content: '旧完成。' },
+    { step_index: 12, type: 'USER_INPUT', created_at: '2026-12-29T08:55:10Z', content: '跨边界无 model' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', created_at: '2026-12-29T08:55:15Z', content: '无 model。' },
+    { step_index: 16, type: 'USER_INPUT', created_at: '2026-12-29T08:55:20Z', content: '新一轮输入' },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'New USER_INPUT after workerOnly turn without model must NOT resurrect Turn 1 Carbon');
+
+  // (13c) Retired Opus tool step followed by Helium tool step (both ahead of SQLite Carbon) must stay 409!
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T08:56:00Z', content: '退役 Opus 后接 Helium 工具步' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:56:05Z', content: '规划。' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-29T08:56:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/j' } }] },
+    { step_index: 12, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T08:56:10Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/k' } }] },
+  ]);
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'claude-opus-5-5-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendOpusHeliumTools = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r5-opus-helium-tools', text: '不可跳过退役 Opus' }),
+  });
+  assert.equal(sendOpusHeliumTools.status, 409);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (13d) Same-turn direct preset tool step + Helium hook still fails closed on retired DB Carbon,
+  //       and a DIFFERENT newer retired Neon preset tool step is NOT overwritten by older DB Carbon!
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T08:57:00Z', content: '同轮预设后接 Helium hook' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T08:57:05Z', content: '规划。' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T08:57:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/l' } }] },
+  ]);
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'gemini-helium-xhigh', toolName: 'run_command' });
+  const r5Hook = scanner.liveHooks.get(convId);
+  if (r5Hook) r5Hook.modelChangedAt = Date.parse('2026-12-29T08:58:00Z');
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-4-carbon-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendPresetHeliumHook = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r5-preset-helium-hook', text: 'Carbon 已下线' }),
+  });
+  assert.equal(sendPresetHeliumHook.status, 409);
+  scanner.liveHooks.delete(convId);
+
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-pro-orchestrator-neon');
+  await quotaMonitor.readMessageModelIds();
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T08:57:00Z', content: '切到已退役 Neon 预设工具步' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T08:57:05Z', content: '旧规划。' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator-neon', created_at: '2026-12-29T08:57:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/m' } }] },
+  ]);
+  const sendNewerRetiredNeonPreset = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r5-newer-neon-preset', text: 'Neon 预设已下线' }),
+  });
+  assert.equal(sendNewerRetiredNeonPreset.status, 409);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (13e) Same-step `MODEL_ALIAS_RETIRED` followed by M669 hook MUST stay 409,
+  //       while LIVE Opus tool step followed by M669 hook MUST resolve cleanly to Opus!
+  writeConvDb([
+    { idx: 21, lastStepIdx: 511, modelEnum: 1667, plannerModelName: 'gemini-pro-orchestrator', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 26, lastStepIdx: 843, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 830, type: 'USER_INPUT', created_at: '2026-12-29T08:59:00Z', content: '同步骤退役 alias + M669 hook' },
+    { step_index: 843, type: 'PLANNER_RESPONSE', model: 'MODEL_ALIAS_RETIRED', created_at: '2026-12-29T08:59:05Z', content: '退役。' },
+  ]);
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'MODEL_PLACEHOLDER_M669', toolName: 'run_command' });
+  const r5AliasHook = scanner.liveHooks.get(convId);
+  if (r5AliasHook) r5AliasHook.modelChangedAt = Date.parse('2026-12-29T09:00:00Z');
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Same-step MODEL_ALIAS_RETIRED must NOT be bypassed by M669 hook');
+  scanner.liveHooks.delete(convId);
+
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T09:01:00Z', content: '有效 Opus 工具步 + M669 hook' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T09:01:05Z', content: '规划。' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-29T09:01:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/n' } }] },
+  ]);
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'MODEL_PLACEHOLDER_M669', toolName: 'run_command' });
+  const r5OpusM669Hook = scanner.liveHooks.get(convId);
+  if (r5OpusM669Hook) r5OpusM669Hook.modelChangedAt = Date.parse('2026-12-29T09:02:00Z');
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelDisplay, 'Orchestrator · Opus 5.5 (High)');
+  assert.equal(det.isCustomOrchestrator, true, 'Live Opus tool step followed by M669 hook must resolve cleanly to Opus');
+  scanner.liveHooks.delete(convId);
+
+  // 14. Codex Round-6 final edge regressions:
+  // (14a) Nameless authoritative planner row followed by Helium must fail closed EVEN IF earlier
+  //       same-turn transcript logged Carbon (`turnFirstModelRaw = Carbon`)!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T09:03:00Z', content: '同轮先 Carbon 后无名 planner 再 Helium' },
+    { step_index: 5, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T09:03:02Z', content: '' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T09:03:08Z', content: '执行。' },
+  ]);
+  writeConvDb([
+    { idx: 0, lastStepIdx: 5, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 1, lastStepIdx: 12, modelEnum: 1777, plannerModelName: '', hasPlanExecute: true, executionModelEnum: 1559 },
+    { idx: 2, lastStepIdx: 14, modelEnum: 1559, plannerModelName: 'gemini-helium-xhigh', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null);
+  assert.equal(det.isCustomOrchestrator, false, 'Nameless planner must NOT fall back to earlier same-turn Carbon in transcript');
+
+  // (14b) Same-turn repeated preset step WITH text (advancing `lastAssistantStepIndex` ahead of SQLite)
+  //       AND unresolved DB planner with repeated preset step must BOTH fail closed (409)!
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T09:04:00Z', content: '同轮重复预设带正文' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T09:04:05Z', content: '' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T09:04:08Z', content: 'ok' },
+  ]);
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-4-carbon-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendPresetTextRetired = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r6-preset-text-retired', text: '底层 Carbon 已退役' }),
+  });
+  assert.equal(sendPresetTextRetired.status, 409, 'Same-turn repeated preset text step must still check retired DB Carbon');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1999, plannerModelName: 'MODEL_PLACEHOLDER_M999', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Unresolved DB planner must NOT be bypassed by same-turn repeated preset step');
+
+  // (14c) Truncated/missing SQLite DB with `Carbon -> retired Opus -> Helium` in same turn
+  //       must pick the more recent Opus from `turnModelHistory` (409 when retired, Opus when live)!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T09:05:00Z', content: '截断 DB 历史模型顺序' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T09:05:02Z', content: '' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-29T09:05:05Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/o' } }] },
+    { step_index: 12, type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', created_at: '2026-12-29T09:05:08Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/p' } }] },
+  ]);
+  const truncatedBlobR6 = makeExecutorMetadataBlob({ lastStepIdx: 10, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true }).subarray(0, 12);
+  writeConvDb([{ idx: 0, raw: truncatedBlobR6 }]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelDisplay, 'Orchestrator · Opus 5.5 (High)', 'Truncated DB must resolve newest non-executor planner (Opus) from turnModelHistory');
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'claude-opus-5-5-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendTruncatedRetiredOpus = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r6-truncated-retired-opus', text: '截断 DB 下退役 Opus 不可放行' }),
+  });
+  assert.equal(sendTruncatedRetiredOpus.status, 409);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // 15. Codex Round-7 regressions (#1, #3, #4, #5):
+  // (15a / R7 #1) Normal chat send with an unanswered ask_question present on an active Orchestrator
+  //     session MUST stay on `inheritViaWakeup` (`--title=Antigravity`), NOT get hijacked into bare `--as-user`!
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T09:06:00Z', content: '未回答问题下普通发送' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T09:06:05Z', content: '' },
+  ]);
+  scanner.recordHookEvent({
+    conversationId: convId,
+    hookEventName: 'PreToolUse',
+    toolCall: { id: 'tc-r7-normal-send', name: 'ask_question', args: { questions: [{ question: '选啥？', options: ['A', 'B'] }] } },
+  });
+  const sendNormalDuringAsk = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r7-normal-during-ask', text: '先不答卡，直接补充一句' }),
+  });
+  assert.equal(sendNormalDuringAsk.status, 200);
+  assert.deepEqual(
+    sentCalls.at(-1).slice(0, 3),
+    ['send-message', '--title=Antigravity', convId],
+    'Normal send during unanswered ask_question must stay on inheritViaWakeup, never bare --as-user'
+  );
+  metaStore.dequeueHookInjections(convId);
+  scanner.liveHooks.delete(convId);
+
+  // (15b / R7 #3) Nameless authoritative planner row followed by internal M669 worker must fail closed (409),
+  //     NEVER falling back to earlier same-turn Carbon!
+  writeTranscript([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T09:07:00Z', content: '无名 planner 后接 M669' },
+    { step_index: 5, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T09:07:02Z', content: '' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', model: 'gemini-flash-worker-agy', created_at: '2026-12-29T09:07:08Z', content: '执行。' },
+  ]);
+  writeConvDb([
+    { idx: 1, lastStepIdx: 12, modelEnum: 1777, plannerModelName: '', hasPlanExecute: true, executionModelEnum: 1669 },
+    { idx: 2, lastStepIdx: 14, modelEnum: 1669, plannerModelName: 'gemini-flash-worker-agy', hasPlanExecute: true, executionModelEnum: 1669 },
+  ]);
+  det = await scanner.getConversationDetail(convId);
+  assert.equal(det.currentModelId, null, 'Nameless planner followed by M669 must NOT fall back to earlier Carbon');
+  assert.equal(det.isCustomOrchestrator, false);
+
+  // (15c / R7 #4) Same-turn repeated preset text step + 3s-later Helium hook must STILL fail closed on retired Carbon or unresolved M999!
+  writeConvDb([
+    { idx: 0, lastStepIdx: 10, modelEnum: 1427, plannerModelName: 'gemini-4-carbon-high', hasPlanExecute: true, executionModelEnum: 1559 },
+  ]);
+  writeTranscript([
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-29T09:08:00Z', content: '重复预设正文+晚3s Helium hook' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T09:08:05Z', content: '' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator', created_at: '2026-12-29T09:08:08Z', content: 'ok' },
+  ]);
+  scanner.recordHookEvent({ conversationId: convId, hookEventName: 'PreToolUse', modelName: 'gemini-helium-xhigh', toolName: 'run_command' });
+  const r7Hook = scanner.liveHooks.get(convId);
+  if (r7Hook) r7Hook.modelChangedAt = Date.parse('2026-12-29T09:08:11Z');
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'gemini-4-carbon-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendR7HookRetired = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r7-hook-retired-carbon', text: '底层 Carbon 退役' }),
+  });
+  assert.equal(sendR7HookRetired.status, 409, '3s-later Helium hook after repeated preset text must still enforce retired DB Carbon');
+  scanner.liveHooks.delete(convId);
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
+
+  // (15d / R7 #5) Long alternating executor sequence (20 steps of Helium <-> M559) on truncated DB
+  //     must NEVER evict the earlier retired Opus planner from `turnModelHistory`!
+  const longAltSteps = [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-29T09:09:00Z', content: '长轮次交替执行器' },
+    { step_index: 10, type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-high', created_at: '2026-12-29T09:09:02Z', content: '' },
+    { step_index: 11, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-29T09:09:04Z', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/q' } }] },
+  ];
+  for (let i = 0; i < 20; i += 1) {
+    longAltSteps.push({
+      step_index: 12 + i,
+      type: 'PLANNER_RESPONSE',
+      model: i % 2 === 0 ? 'MODEL_PLACEHOLDER_M559' : 'gemini-helium-xhigh',
+      created_at: new Date(Date.parse('2026-12-29T09:09:06Z') + i * 1000).toISOString(),
+      tool_calls: [{ name: 'read_file', args: { Path: `/tmp/q${i}` } }],
+    });
+  }
+  writeTranscript(longAltSteps);
+  writeConvDb([{ idx: 0, raw: truncatedBlobR6 }]);
+  activeConfigs = liveConfigs.filter((c) => c.modelId !== 'claude-opus-5-5-high');
+  await quotaMonitor.readMessageModelIds();
+  const sendLongAltRetiredOpus = await fetch(`${base}/conversations/${convId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ clientMessageId: 'orch-r7-long-alt-opus', text: '长交替执行器不可挤掉退役 Opus' }),
+  });
+  assert.equal(sendLongAltRetiredOpus.status, 409, 'Long alternating executors must NOT evict Opus from turnModelHistory');
+  activeConfigs = [...liveConfigs];
+  await quotaMonitor.readMessageModelIds();
 });
 
 test('Native ask_question builder: structured interactionAnswers and legacy fallbackText parsing', () => {

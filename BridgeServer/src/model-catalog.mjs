@@ -404,15 +404,70 @@ export function lookupModelInfo(raw, dynamicFamilies = null, defaultModelId = nu
 }
 
 /**
+ * Returns true for Antigravity's non-selectable internal Orchestrator worker IDs
+ * (e.g. `gemini-flash-worker-agy` / `M669`) that are NOT present in the live or
+ * static selectable catalog. Never matches a model exposed in `dynamicFamilies`.
+ */
+export function isInternalOrchestratorWorkerModel(rawOrInfo, dynamicFamilies = null) {
+  const raw =
+    typeof rawOrInfo === 'string'
+      ? rawOrInfo
+      : rawOrInfo && typeof rawOrInfo === 'object'
+        ? rawOrInfo.id || rawOrInfo.familyName || ''
+        : '';
+  if (!raw || typeof raw !== 'string') return false;
+  const clean = raw.trim().replace(/^["'`]+|["'`]+$/g, '');
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  if (Array.isArray(dynamicFamilies) && dynamicFamilies.length > 0) {
+    for (const fam of dynamicFamilies) {
+      for (const v of fam?.variants || []) {
+        if (v?.id?.toLowerCase() === lower || v?.displayName?.toLowerCase() === lower) {
+          return false;
+        }
+      }
+    }
+  }
+  if (BY_ID.has(lower) || BY_DISPLAY_LOWER.has(lower)) return false;
+  return /(?:^|[-_])worker(?:[-_]|$)/i.test(lower);
+}
+
+/**
  * Returns true for faster executor-tier models that Antigravity Orchestrator
  * commonly offloads routine steps to (`Gemini Helium`, `Gemini Hydrogen`,
- * `Flash`, `Claude Sonnet`). Used to prefer the turn's planner model when
- * resolving an active Orchestrator session's primary model.
+ * `Flash`, `Claude Sonnet`, or internal `*-worker-*` models). Used to prefer
+ * the turn's planner model when resolving an active Orchestrator session's primary model.
  */
-export function isOrchestratorExecutorModel(info) {
+export function isOrchestratorExecutorModel(info, dynamicFamilies = null) {
   if (!info || typeof info !== 'object') return false;
+  if (isInternalOrchestratorWorkerModel(info, dynamicFamilies)) return true;
   const key = `${info.familyId || ''} ${info.id || ''} ${info.shortFamily || ''}`.toLowerCase();
   return /\b(?:helium|hydrogen|flash|sonnet)\b|gemini-helium|gemini-4-hydrogen|gemini-3\.\d+-flash|claude-sonnet/.test(key);
+}
+
+const STATIC_ORCH_VARIANTS =
+  MODEL_FAMILIES.find((f) => f && f.familyId === 'orchestrator')?.variants || [];
+
+function matchOrchestratorPresetVariant(variants, plannerInfo) {
+  if (!Array.isArray(variants) || variants.length === 0 || !plannerInfo) return null;
+  const shortLower = String(plannerInfo.shortFamily || '').trim().toLowerCase();
+  const familyLower = String(plannerInfo.familyId || '').trim().toLowerCase();
+  const thinkingLower = String(plannerInfo.thinking || '').trim().toLowerCase();
+  return (
+    variants.find((v) => {
+      const labelLower = String(v?.thinkingLabel || '').trim().toLowerCase();
+      if (!labelLower) return false;
+      const familyMatches =
+        shortLower === labelLower ||
+        familyLower === labelLower ||
+        familyLower.endsWith(`-${labelLower}`);
+      if (!familyMatches) return false;
+      if (labelLower === 'neon') {
+        return thinkingLower === 'high' || thinkingLower === 'xhigh' || thinkingLower === '';
+      }
+      return thinkingLower === 'high' || thinkingLower === '';
+    }) || null
+  );
 }
 
 /**
@@ -443,9 +498,10 @@ export function resolveOrchestratorModelInfo(
   }
 
   // If the only observed model is an uncorroborated executor-tier step (not confirmed by
-  // authoritative `executor_metadata` or an earlier planner step), surface clean Orchestrator
-  // display and fail closed (`isCustomOrchestrator: false`) so offload never bypasses retirement.
-  if (!allowCustomPlanner) {
+  // authoritative `executor_metadata` or an earlier planner step), or an internal non-selectable
+  // worker model (e.g. `gemini-flash-worker-agy`), surface clean Orchestrator display and fail
+  // closed (`isCustomOrchestrator: false`) so offload never bypasses retirement.
+  if (!allowCustomPlanner || isInternalOrchestratorWorkerModel(plannerInfo, dynamicFamilies)) {
     return {
       id: null,
       thinking: 'high',
@@ -492,22 +548,7 @@ export function resolveOrchestratorModelInfo(
   // - Orchestrator (Argon) -> Argon (High)
   // Custom effort overrides (e.g. Carbon Low / Medium) preserve Desktop via custom Orchestrator.
   if (orchFamily && Array.isArray(orchFamily.variants) && orchFamily.variants.length > 0) {
-    const shortLower = String(plannerInfo.shortFamily || '').trim().toLowerCase();
-    const familyLower = String(plannerInfo.familyId || '').trim().toLowerCase();
-    const thinkingLower = String(plannerInfo.thinking || '').trim().toLowerCase();
-    const matched = orchFamily.variants.find((v) => {
-      const labelLower = String(v?.thinkingLabel || '').trim().toLowerCase();
-      if (!labelLower) return false;
-      const familyMatches =
-        shortLower === labelLower ||
-        familyLower === labelLower ||
-        familyLower.endsWith(`-${labelLower}`);
-      if (!familyMatches) return false;
-      if (labelLower === 'neon') {
-        return thinkingLower === 'high' || thinkingLower === 'xhigh' || thinkingLower === '';
-      }
-      return thinkingLower === 'high' || thinkingLower === '';
-    });
+    const matched = matchOrchestratorPresetVariant(orchFamily.variants, plannerInfo);
     if (matched) {
       return {
         ...matched,
@@ -517,6 +558,27 @@ export function resolveOrchestratorModelInfo(
         provider: orchFamily.provider,
         isCustomOrchestrator: false,
         orchestratorPlannerModelId: plannerInfo.id || null,
+      };
+    }
+    // If a known static preset (e.g. Orchestrator Carbon) was specifically retired from the live
+    // Orchestrator family while another preset (e.g. Neon) remains, fail closed rather than
+    // silently reclassifying the retired preset as a custom Orchestrator combination.
+    if (hasLiveCatalog && matchOrchestratorPresetVariant(STATIC_ORCH_VARIANTS, plannerInfo)) {
+      const baseShort = String(plannerInfo.shortFamily || plannerInfo.familyName || plannerInfo.displayName || '').trim() || 'Custom';
+      const effort = String(plannerInfo.thinkingLabel || '').trim();
+      const effortSuffix = effort && effort.toLowerCase() !== 'default' ? ` (${effort})` : '';
+      return {
+        id: null,
+        thinking: plannerInfo.thinking || 'high',
+        thinkingLabel: baseShort,
+        displayName: `Orchestrator · ${baseShort}${effortSuffix}`,
+        shortLabel: `Orch · ${baseShort}`,
+        familyId: 'orchestrator',
+        familyName: 'Orchestrator',
+        shortFamily: 'Orchestrator',
+        provider: plannerInfo.provider || 'google',
+        isCustomOrchestrator: false,
+        orchestratorPlannerModelId: null,
       };
     }
   }

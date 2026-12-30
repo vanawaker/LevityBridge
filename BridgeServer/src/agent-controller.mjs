@@ -263,16 +263,18 @@ export class AgentController {
       asUser = false,
       model = null,
       preserveAsUser = false,
+      inheritViaWakeup = false,
     } = {}
   ) {
     const strictAsUser = Boolean(model || preserveAsUser);
+    const strictDelivery = Boolean(strictAsUser || inheritViaWakeup);
     if (strictAsUser && (!this.supportsMessageModel || !this.isSidecarRuntime())) {
       throw Object.assign(new Error('当前桌面插件不支持在续聊时指定模型，请升级并重启 Antigravity。'), {
         statusCode: 501, code: 'MESSAGE_MODEL_UNSUPPORTED',
       });
     }
-    const materialized = this.materializeAttachments(conversationId, attachments, metaStore, { keepStagingCopy: strictAsUser });
-    if (strictAsUser && materialized.length !== attachments.length) {
+    const materialized = this.materializeAttachments(conversationId, attachments, metaStore, { keepStagingCopy: strictDelivery });
+    if (strictDelivery && materialized.length !== attachments.length) {
       throw Object.assign(new Error('部分附件已过期，请重新上传后发送。'), { statusCode: 409, code: 'ATTACHMENT_EXPIRED' });
     }
     const rawCleanText = String(text || '').trim();
@@ -282,7 +284,7 @@ export class AgentController {
       throw new Error(`未找到可执行的官方 agentapi: ${this.agentApiPath}`);
     }
 
-    if (!strictAsUser && metaStore && materialized.length > 0) {
+    if (!strictDelivery && metaStore && materialized.length > 0) {
       metaStore.recordMessageAttachments(conversationId, clientMessageId, materialized);
     }
 
@@ -297,7 +299,7 @@ export class AgentController {
     // than a queued SYSTEM_MESSAGE wakeup, without enqueueing a duplicate PreInvocation hook step.
     // Preserve workspace, PLAN/BOOST/GOAL directives, and attachment read hints using the exact
     // canonical tags that `stripUserWrapper` strips cleanly from displayed user bubbles.
-    if ((asUser || strictAsUser) && this.isSidecarRuntime()) {
+    if (!inheritViaWakeup && (asUser || strictAsUser) && this.isSidecarRuntime()) {
       const asUserParts = [injectedUserText];
       if (workspacePath) {
         asUserParts.push(`[Workspace: ${workspacePath}]`);
@@ -324,7 +326,7 @@ export class AgentController {
         });
         this.#assertAgentApiStdoutOk(stdout);
         const persistenceWarnings = [];
-        if (strictAsUser) {
+        if (strictDelivery) {
           // The in-flight row already carries the attachment preview. Bind its permanent
           // message ID only after acceptance so a rejected request cannot claim a retry.
           // Never turn an already-accepted Desktop send into an error if local disk metadata fails (e.g. ENOSPC).
@@ -362,7 +364,7 @@ export class AgentController {
         };
       } catch (asUserErr) {
         // A model-aware or custom-Orchestrator preserveAsUser send must never fall through to a second wakeup.
-        if (strictAsUser) {
+        if (strictDelivery) {
           const isTimeout = Boolean(asUserErr.killed || asUserErr.signal || asUserErr.code === 'ETIMEDOUT');
           const diagnostic = [asUserErr.stderr, asUserErr.stdout,
             String(asUserErr.message).startsWith('Command failed:') ? '' : asUserErr.message].join('\n');
@@ -420,16 +422,48 @@ export class AgentController {
         maxBuffer: 1024 * 1024,
       });
       this.#assertAgentApiStdoutOk(stdout);
+      const persistenceWarnings = [];
+      if (strictDelivery) {
+        if (materialized.length) {
+          try {
+            metaStore?.recordMessageAttachments(conversationId, clientMessageId, materialized);
+          } catch (metaErr) {
+            const msg = metaErr?.code || metaErr?.message || 'attachment_metadata_failed';
+            persistenceWarnings.push(`attachment_metadata:${msg}`);
+            console.error('[LevityBridge] Non-fatal post-send attachment metadata error:', metaErr?.message || metaErr);
+          }
+        }
+        for (const item of materialized) {
+          try {
+            const staged = metaStore?.consumeStagedUpload(item.id);
+            if (staged && staged.stagedPath !== item.localPath) {
+              try { unlinkSync(staged.stagedPath); } catch { /* already consumed */ }
+            }
+          } catch (consumeErr) {
+            const msg = consumeErr?.code || consumeErr?.message || 'consume_staged_upload_failed';
+            persistenceWarnings.push(`consume_staged_upload:${msg}`);
+            console.error('[LevityBridge] Non-fatal post-send consumeStagedUpload error:', consumeErr?.message || consumeErr);
+          }
+        }
+      }
       return {
         ok: true,
         conversationId,
         clientMessageId,
         attachments: materialized,
         deliveredAsUser: false,
+        ...(inheritViaWakeup ? { inheritedViaWakeup: true } : {}),
+        ...(persistenceWarnings.length > 0 ? { warnings: persistenceWarnings } : {}),
         rawOutput: (stdout || stderr || '').trim(),
       };
     } catch (err) {
       metaStore?.removeHookInjection?.(conversationId, clientMessageId);
+      if (inheritViaWakeup) {
+        throw Object.assign(new Error('无法确认发送结果，请先刷新会话。'), {
+          statusCode: 504,
+          code: 'SEND_OUTCOME_AMBIGUOUS',
+        });
+      }
       throw err;
     }
   }
