@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { promisify } from 'node:util';
 import { lookupModelInfo } from './model-catalog.mjs';
+import { safeTruncate } from './unicode-safe.mjs';
 import {
   checkWorkspaceVolume, DesktopProjects, findWorkspaceDirectory, matchingDesktopProjects,
   openWorkspaceDirectory, resolveWorkspaceDirectory,
@@ -536,7 +537,7 @@ export class AgentController {
     if (model && model !== 'default' && model !== 'inherit') {
       args.push(`--model=${model}`);
     }
-    const effectiveTitle = String(title || createProjectName || cleanPrompt.slice(0, 36)).trim();
+    const effectiveTitle = String(title || createProjectName || safeTruncate(cleanPrompt, 36)).trim();
     if (effectiveTitle) {
       args.push(`--title=${effectiveTitle}`);
     }

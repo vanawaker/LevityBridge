@@ -23,6 +23,7 @@ import { generateQrSvg } from '../src/qr-svg.mjs';
 import { QuotaMonitor } from '../src/quota-monitor.mjs';
 import { isBlockedSecretPath, matchesIfRange, openVerifiedFileDescriptor, parseByteRange } from '../src/resource-resolver.mjs';
 import { loadHostConfig, loadLocalExtensionModule, resolveApnsOptionsFromHost, validateLocalExtensionPath } from '../src/sidecar-entry.mjs';
+import { safeJsonStringify, safeTruncate, sanitizeJsonLoneSurrogates, toWellFormedString } from '../src/unicode-safe.mjs';
 import { resolveWorkspaceDirectory, workspaceLocations } from '../src/workspace-paths.mjs';
 
 function workspaceFixture(t) {
@@ -12787,4 +12788,153 @@ test('Native ask_question submission: BridgeServer + InteractionService end-to-e
   assert.equal(noLsCancelRes.status, 501);
   assert.equal((await noLsCancelRes.json()).code, 'UNSUPPORTED');
   assert.equal(agentApiCalls.length, 2, 'Cancelled interaction without LS endpoint must never fall back to agentapi');
+});
+
+test('unicode-safe: safeTruncate and safeJsonStringify prevent split emoji and lone UTF-16 surrogates', () => {
+  // 1. Cutting right across a 2-unit emoji (UTF-16 index 599..600) drops the split unit cleanly
+  const withBoundaryEmoji = 'a'.repeat(599) + '🚀' + 'tail';
+  const cut600 = safeTruncate(withBoundaryEmoji, 600);
+  assert.equal(cut600.length, 599);
+  assert.equal(cut600.isWellFormed(), true);
+  assert.equal(cut600, 'a'.repeat(599));
+
+  // Cutting at 601 preserves the full emoji intact
+  const cut601 = safeTruncate(withBoundaryEmoji, 601);
+  assert.equal(cut601, 'a'.repeat(599) + '🚀');
+  assert.equal(cut601.isWellFormed(), true);
+
+  // Pre-existing lone high surrogate right at boundary is preserved visibly as U+FFFD rather than silently dropped
+  assert.equal(safeTruncate('a\ud800b', 2), 'a\ufffd');
+
+  // Interior lone surrogates are healed to U+FFFD
+  const interiorBroken = 'ok-\ud83d-end-\udc00!';
+  assert.equal(toWellFormedString(interiorBroken), 'ok-\ufffd-end-\ufffd!');
+  assert.equal(safeTruncate(interiorBroken, 50), 'ok-\ufffd-end-\ufffd!');
+  assert.equal(safeTruncate('abc', 0), '');
+  assert.equal(safeTruncate('abc', -5), '');
+  assert.equal(safeTruncate('abc', NaN), '');
+
+  // 2. safeJsonStringify heals lone high/low surrogates in values AND keys, preserves valid pairs & literal \\ud83d text
+  const tricky = {
+    loneHigh: 'prefix\ud83dsuffix',
+    loneLow: 'prefix\ude80suffix',
+    validEmoji: '🚀🎉',
+    literalEscapeText: '\\ud83d and \\\\ud83d',
+    slashPlusLone: '\\\ud83d',
+    ['key\ud83dbroken']: 'val',
+  };
+  const json = safeJsonStringify(tricky);
+  // Zero lone surrogate \uD800-\uDFFF escapes may remain in wire JSON
+  const loneHighRe = /(?<!\\)\\u[dD][89aAbB][0-9a-fA-F]{2}(?!\\u[dD][cCdDeEfF][0-9a-fA-F]{2})/;
+  const loneLowRe = /(?<!\\u[dD][89aAbB][0-9a-fA-F]{2})\\u[dD][cCdDeEfF][0-9a-fA-F]{2}/;
+  assert.equal(loneHighRe.test(json), false, `Wire JSON must not contain lone high surrogate: ${json}`);
+  assert.equal(loneLowRe.test(json), false, `Wire JSON must not contain lone low surrogate: ${json}`);
+
+  const parsed = JSON.parse(json);
+  assert.equal(parsed.loneHigh, 'prefix\ufffdsuffix');
+  assert.equal(parsed.loneLow, 'prefix\ufffdsuffix');
+  assert.equal(parsed.validEmoji, '🚀🎉');
+  assert.equal(parsed.literalEscapeText, '\\ud83d and \\\\ud83d', 'Literal text mentioning \\ud83d must be preserved verbatim');
+  assert.equal(parsed.slashPlusLone, '\\\ufffd', 'Literal backslash followed by actual lone surrogate must heal only the surrogate');
+  assert.equal(parsed['key\ufffdbroken'], 'val', 'Lone surrogate in object key must be healed too');
+
+  // Explicit valid surrogate pair escape inside pre-serialized JSON string stays untouched
+  assert.equal(sanitizeJsonLoneSurrogates('{"emoji":"\\ud83d\\ude80","bad":"\\ud83d"}'), '{"emoji":"\\ud83d\\ude80","bad":"\\ufffd"}');
+});
+
+test('BrainScanner + BridgeServer: emoji on 600-char outputPreview / 140-char preview / 2400-char thinking boundary produces strictly valid UTF-8 JSON', async (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'levity-surrogate-e2e-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const appData = join(sandbox, 'app-data');
+  const stateDir = join(sandbox, 'state');
+  const convId = 'b0b0b0b0-1111-4444-8888-222222222222';
+  const convDir = join(appData, 'brain', convId);
+  const logsDir = join(convDir, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+
+  const nowIso = new Date().toISOString();
+  const boundaryToolOut = 'x'.repeat(599) + '🚀' + 'after-emoji';
+  const boundaryThinking = 't'.repeat(2399) + '🔥' + 'more-thinking';
+  const boundaryReply = 'r'.repeat(139) + '🚀' + 'final reply text \ud83d raw-lone';
+
+  const steps = [
+    {
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: nowIso,
+      content: 'u'.repeat(47) + '🌟' + ' title boundary check',
+    },
+    {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: nowIso,
+      thinking: boundaryThinking,
+      content: '',
+      tool_calls: [{ id: 'tc-emoji', name: 'run_command', args: { CommandLine: 'c'.repeat(79) + '🎯' } }],
+    },
+    {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: nowIso,
+      content: boundaryToolOut,
+    },
+    {
+      step_index: 3,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: nowIso,
+      content: boundaryReply,
+    },
+  ];
+  writeFileSync(join(logsDir, 'transcript.jsonl'), steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf-8');
+
+  const metaStore = new MetaStore({ stateDir });
+  const scanner = new BrainScanner({ appDataDirs: [appData], metaStore });
+  const server = new BridgeServer({
+    host: '127.0.0.1',
+    port: 0,
+    metaStore,
+    brainScanner: scanner,
+    agentController: { isAvailable: () => false },
+    enableWatcher: false,
+  });
+  await server.start();
+  t.after(() => server.stop());
+
+  const port = server.getBoundPort();
+  const authHeader = { Authorization: `Bearer ${metaStore.getToken()}` };
+
+  const loneHighRe = /(?<!\\)\\u[dD][89aAbB][0-9a-fA-F]{2}(?!\\u[dD][cCdDeEfF][0-9a-fA-F]{2})/;
+  const loneLowRe = /(?<!\\u[dD][89aAbB][0-9a-fA-F]{2})\\u[dD][cCdDeEfF][0-9a-fA-F]{2}/;
+  for (const path of ['/api/v1/bootstrap', `/api/v1/conversations/${convId}`, `/api/v1/conversations/${convId}?afterStep=0`]) {
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, { headers: authHeader });
+    assert.equal(res.status, 200);
+    const rawText = await res.text();
+    assert.equal(rawText.isWellFormed(), true, `${path} response text must be well-formed`);
+    assert.equal(loneHighRe.test(rawText), false, `${path} raw JSON must contain zero lone high surrogate escapes`);
+    assert.equal(loneLowRe.test(rawText), false, `${path} raw JSON must contain zero lone low surrogate escapes`);
+    const parsed = JSON.parse(rawText);
+    if (path === '/api/v1/bootstrap') {
+      const conv = parsed.workspaces.flatMap((w) => w.conversations).find((c) => c.id === convId);
+      assert.ok(conv);
+      assert.equal(conv.title, 'u'.repeat(47));
+      assert.equal(conv.lastPreview, 'r'.repeat(139));
+    }
+    if (path.startsWith('/api/v1/conversations/')) {
+      const assistant = parsed.detail.items.find((it) => it.role === 'assistant');
+      assert.ok(assistant);
+      assert.equal(assistant.toolCalls[0].outputPreview, 'x'.repeat(599));
+      assert.equal(assistant.toolCalls[0].summary, 'c'.repeat(79));
+      assert.ok(assistant.content.includes('\ufffd'), 'Upstream lone surrogate in content must be healed to U+FFFD on wire');
+      assert.equal(assistant.thinking, `${'t'.repeat(2399)}\n…`);
+    }
+  }
 });

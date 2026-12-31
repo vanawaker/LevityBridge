@@ -5,6 +5,8 @@
  * `ANTIGRAVITY_CSRF_TOKEN` contract (`x-antigravity-csrf-token`).
  */
 
+import { safeJsonStringify, safeTruncate } from './unicode-safe.mjs';
+
 const SAFE_CONV_RE = /^[0-9a-zA-Z_-]{6,64}$/;
 
 export class ConversationServiceError extends Error {
@@ -103,7 +105,7 @@ export class ConversationService {
               'Connect-Protocol-Version': '1',
               [headerName]: endpoint.csrf,
             },
-            body: JSON.stringify(payload || {}),
+            body: safeJsonStringify(payload || {}),
             signal: controller.signal,
           }
         );
@@ -207,7 +209,7 @@ export class ConversationService {
     }
     const clean = {};
     if (Object.prototype.hasOwnProperty.call(annotations, 'title')) {
-      const title = String(annotations.title ?? '').trim().slice(0, 120);
+      const title = safeTruncate(String(annotations.title ?? '').trim(), 120);
       if (!title) {
         throw new ConversationServiceError('INVALID_TITLE', '会话标题不能为空', 400);
       }

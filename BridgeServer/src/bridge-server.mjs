@@ -26,6 +26,7 @@ import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
 import { MODEL_FAMILIES } from './model-catalog.mjs';
 import { generateQrSvg } from './qr-svg.mjs';
 import { QuotaMonitor } from './quota-monitor.mjs';
+import { safeJsonStringify, safeTruncate, sanitizeJsonLoneSurrogates } from './unicode-safe.mjs';
 import {
   buildContentDisposition,
   classifyResourceFile,
@@ -290,7 +291,8 @@ function deflateWsPayload(rawBuffer) {
 }
 
 function encodeWsText(obj, { compress = false } = {}) {
-  const data = Buffer.from(typeof obj === 'string' ? obj : JSON.stringify(obj), 'utf-8');
+  const jsonText = typeof obj === 'string' ? sanitizeJsonLoneSurrogates(obj) : safeJsonStringify(obj);
+  const data = Buffer.from(jsonText, 'utf-8');
   if (compress && data.length >= WS_COMPRESS_THRESHOLD_BYTES) {
     const compressed = deflateWsPayload(data);
     if (compressed.length < data.length) {
@@ -1109,7 +1111,7 @@ export class BridgeServer {
     }
     let thinking = publicItem.thinking;
     if (typeof thinking === 'string' && thinking.length > maxThinking) {
-      thinking = `${thinking.slice(0, maxThinking)}\n…`;
+      thinking = `${safeTruncate(thinking, maxThinking)}\n…`;
       changed = true;
     }
     let toolCalls = publicItem.toolCalls;
@@ -1125,7 +1127,7 @@ export class BridgeServer {
         changed = true;
         toolCalls = toolCalls.map((tc) =>
           typeof tc.outputPreview === 'string' && tc.outputPreview.length > maxToolOut
-            ? { ...tc, outputPreview: `${tc.outputPreview.slice(0, maxToolOut)}\n…` }
+            ? { ...tc, outputPreview: `${safeTruncate(tc.outputPreview, maxToolOut)}\n…` }
             : tc
         );
       }
@@ -1156,7 +1158,7 @@ export class BridgeServer {
             budget -= seg.thinking.length;
             return seg;
           }
-          const clipped = `${seg.thinking.slice(0, budget)}\n…`;
+          const clipped = `${safeTruncate(seg.thinking, budget)}\n…`;
           budget = 0;
           return { ...seg, thinking: clipped };
         });
@@ -1333,7 +1335,7 @@ export class BridgeServer {
   }
 
   #sendLocalJson(res, status, data) {
-    const rawBuf = Buffer.from(JSON.stringify(data), 'utf-8');
+    const rawBuf = Buffer.from(safeJsonStringify(data), 'utf-8');
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -1394,7 +1396,7 @@ export class BridgeServer {
   }
 
   #sendJson(res, status, data, req = null) {
-    const rawBuf = Buffer.from(JSON.stringify(data), 'utf-8');
+    const rawBuf = Buffer.from(safeJsonStringify(data), 'utf-8');
     const acceptEnc = String(req?.headers?.['accept-encoding'] || '').toLowerCase();
     const headers = {
       'Content-Type': 'application/json; charset=utf-8',
@@ -1439,7 +1441,7 @@ export class BridgeServer {
 
     let entry = cacheKey ? this._responseCache.get(cacheKey) : null;
     if (!entry || entry.etag !== etag || entry.seq !== this.seq) {
-      const rawBuf = Buffer.from(JSON.stringify(payload), 'utf-8');
+      const rawBuf = Buffer.from(safeJsonStringify(payload), 'utf-8');
       entry = { etag, seq: this.seq, rawBuf, gzipBuf: null };
       if (cacheKey) {
         if (this._responseCache.size >= 64) {
@@ -2032,19 +2034,26 @@ export class BridgeServer {
                   if (isErrorStop || (hasCurrentTurnReply && !isSilentStop)) {
                     let bodyText = isErrorStop ? '会话执行过程中遇到错误' : '本轮任务已完成';
                     if (isErrorStop && currentTurnError?.content) {
-                      bodyText = stripInlineAttachmentMarkdown(currentTurnError.content)
-                        .replace(/[#*`>]/g, '')
-                        .replace(/\s+/g, ' ')
-                        .trim()
-                        .slice(0, 140);
+                      bodyText = safeTruncate(
+                        stripInlineAttachmentMarkdown(currentTurnError.content)
+                          .replace(/[#*`>]/g, '')
+                          .replace(/\s+/g, ' ')
+                          .trim(),
+                        140
+                      );
                     } else if (displayContent && !this.brainScanner?.isSilentReply?.(displayContent)) {
-                      bodyText = stripInlineAttachmentMarkdown(displayContent)
-                        .replace(/[#*`>]/g, '')
-                        .replace(/\s+/g, ' ')
-                        .trim()
-                        .slice(0, 140);
+                      bodyText = safeTruncate(
+                        stripInlineAttachmentMarkdown(displayContent)
+                          .replace(/[#*`>]/g, '')
+                          .replace(/\s+/g, ' ')
+                          .trim(),
+                        140
+                      );
                     } else if (previewAssistant?.attachments?.length > 0) {
-                      bodyText = `[图片] ${previewAssistant.attachments.map((a) => a.name).join('、')}`.slice(0, 140);
+                      bodyText = safeTruncate(
+                        `[图片] ${previewAssistant.attachments.map((a) => a.name).join('、')}`,
+                        140
+                      );
                     } else if (leakedTail !== null) {
                       bodyText = LEAKED_ASSISTANT_PREVIEW_FALLBACK;
                     }
@@ -2136,7 +2145,7 @@ export class BridgeServer {
           modelCatalogRevision: catalog?.revision || null,
           quota,
         };
-        const etag = `W/"b-${createHash('sha1').update(JSON.stringify(semanticCore)).digest('hex').slice(0, 16)}"`;
+        const etag = `W/"b-${createHash('sha1').update(safeJsonStringify(semanticCore)).digest('hex').slice(0, 16)}"`;
         this.#sendConditionalJson(req, res, {
           etag,
           cacheKey: `bootstrap:${serverStatus.connectedClients}`,
@@ -2258,7 +2267,7 @@ export class BridgeServer {
         } catch {
           // Keep raw
         }
-        const originalName = basename(decodedName).slice(0, 120) || 'upload.bin';
+        const originalName = safeTruncate(basename(decodedName), 120) || 'upload.bin';
         const ext = extname(originalName).toLowerCase() || '';
         const mimeHeader = String(req.headers['x-mime-type'] || req.headers['content-type'] || '').split(';')[0].trim();
         const mimeType = mimeHeader || MIME_BY_EXT[ext] || 'application/octet-stream';
@@ -2456,7 +2465,7 @@ export class BridgeServer {
           ...(deltaMode ? { deltaMode } : {}),
           ...(deltaMode && echoedAfterStep !== null ? { afterStep: echoedAfterStep } : {}),
         };
-        const etag = `W/"d-${createHash('sha1').update(JSON.stringify(semanticCore)).digest('hex').slice(0, 16)}"`;
+        const etag = `W/"d-${createHash('sha1').update(safeJsonStringify(semanticCore)).digest('hex').slice(0, 16)}"`;
         const cacheKey = `detail:${convId}:${limit}:${supportsInlineImages ? 1 : 0}:${includeItemId}:${includeStep ?? ''}:${hasAfterStepParam ? (afterStep ?? 'invalid') : ''}:${afterItemId}`;
         this.#sendConditionalJson(req, res, {
           etag,
@@ -3640,7 +3649,7 @@ export class BridgeServer {
           }
         }
         const payload = this.resourceResolver.readSwarmBoard(convId, { limit });
-        const etag = `W/"sw-${createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 16)}"`;
+        const etag = `W/"sw-${createHash('sha1').update(safeJsonStringify(payload)).digest('hex').slice(0, 16)}"`;
         this.#sendConditionalJson(req, res, { etag, cacheKey: null, payload });
         return;
       }

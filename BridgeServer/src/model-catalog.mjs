@@ -5,6 +5,7 @@
  * `<USER_SETTINGS_CHANGE>` display names, and model tier aliases.
  */
 import { createHash } from 'node:crypto';
+import { safeTruncate } from './unicode-safe.mjs';
 
 export const MODEL_FAMILIES = [
   {
@@ -143,7 +144,7 @@ function shortenFamilyName(familyName) {
   if (/^claude\s+/i.test(clean)) return clean.replace(/^claude\s+/i, '');
   if (/^gpt-oss\b/i.test(clean)) return 'GPT-OSS';
   if (/^orchestrator\b/i.test(clean)) return 'Orchestrator';
-  return clean.length > 14 ? clean.slice(0, 14) : clean;
+  return clean.length > 14 ? safeTruncate(clean, 14) : clean;
 }
 
 function shortenThinkingLabel(thinkingLabel) {
@@ -395,7 +396,7 @@ export function lookupModelInfo(raw, dynamicFamilies = null, defaultModelId = nu
     thinking: 'high',
     thinkingLabel: 'Default',
     displayName: clean,
-    shortLabel: clean.length > 18 ? clean.slice(0, 18) : clean,
+    shortLabel: clean.length > 18 ? safeTruncate(clean, 18) : clean,
     familyId: 'custom',
     familyName: clean,
     shortFamily: clean,

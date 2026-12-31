@@ -19,6 +19,7 @@ import {
   resolveOrchestratorModelInfo,
 } from './model-catalog.mjs';
 import { computeResourceId, isBlockedSecretPath } from './resource-resolver.mjs';
+import { safeTruncate } from './unicode-safe.mjs';
 import { DesktopProjects, findWorkspaceDirectory, isLazyHomeDirectory, workspacePathMetadata } from './workspace-paths.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -859,7 +860,7 @@ export function parseUpdateStepsArgs(args) {
     if (!title) continue;
     const rawStatus = String(entry.status ?? 'pending').trim().toLowerCase();
     const status = VALID_STEP_STATUSES.has(rawStatus) ? rawStatus : 'pending';
-    normalized.push({ title: title.slice(0, 120), status });
+    normalized.push({ title: safeTruncate(title, 120), status });
     if (normalized.length >= 20) break;
   }
   return normalized.length > 0 ? normalized : null;
@@ -869,7 +870,7 @@ export function parseUpdateFocusArgs(args) {
   if (!args || typeof args !== 'object') return null;
   const raw = typeof args.focus === 'string' ? args.focus : '';
   const clean = raw.replace(/^"|"$/g, '').replace(/\s+/g, ' ').trim();
-  return clean ? clean.slice(0, 140) : null;
+  return clean ? safeTruncate(clean, 140) : null;
 }
 
 export function formatTaskStepsSummary(steps) {
@@ -903,12 +904,12 @@ function summarizeToolArgs(name, args) {
   }
   if (args.toolSummary) return clean(args.toolSummary);
   if (args.Path) return basename(clean(args.Path)) || clean(args.Path);
-  if (args.CommandLine) return clean(args.CommandLine).slice(0, 80);
-  if (args.query) return clean(args.query).slice(0, 80);
+  if (args.CommandLine) return safeTruncate(clean(args.CommandLine), 80);
+  if (args.query) return safeTruncate(clean(args.query), 80);
   if (args.Role) return `${clean(args.TypeName || 'subagent')}: ${clean(args.Role)}`;
   if (name === 'ask_question') {
     const parsed = parseAskQuestionArgs(args);
-    if (parsed?.question) return parsed.question.slice(0, 80);
+    if (parsed?.question) return safeTruncate(parsed.question, 80);
   }
   if (name === 'swarm' && args.action) {
     const act = clean(args.action);
@@ -917,7 +918,7 @@ function summarizeToolArgs(name, args) {
   }
   for (const val of Object.values(args)) {
     if (typeof val === 'string' && val.trim()) {
-      return clean(val).slice(0, 60);
+      return safeTruncate(clean(val), 60);
     }
     if (typeof val === 'number' || typeof val === 'boolean') {
       return String(val);
@@ -1110,7 +1111,7 @@ function compactSubagentRoleName(role, title = '') {
   const swarmMatch = /^Swarm Worker\s*\(([^)]+)\)$/i.exec(raw);
   const shortName = (swarmMatch ? swarmMatch[1] : raw).trim();
   if (!shortName || /^会话\s+[0-9a-f]{6,}$/i.test(shortName)) return '';
-  return shortName.length > 26 ? `${shortName.slice(0, 25)}…` : shortName;
+  return shortName.length > 26 ? `${safeTruncate(shortName, 25)}…` : shortName;
 }
 
 function formatRunningSubagentsStatus(runningSubs) {
@@ -2730,7 +2731,7 @@ export class BrainScanner {
           if (existingTool) {
             const mutOwner = ensureMutableItem(batch.ownerIndex);
             const targetTool = mutOwner.toolCalls[toolIdx];
-            targetTool.outputPreview = out.slice(0, 600);
+            targetTool.outputPreview = safeTruncate(out, 600);
             targetTool.status = step.status === 'ERROR' ? 'error' : 'done';
             if (step.status !== 'ERROR') {
               const stepMs = createdAt ? Date.parse(createdAt) || 0 : 0;
@@ -2810,9 +2811,9 @@ export class BrainScanner {
         if (src.kind === 'literal') {
           lastPreview = src.text;
         } else if (src.collapseSpaces) {
-          lastPreview = stripInlineAttachmentMarkdown(src.text).replace(/\s+/g, ' ').slice(0, 140);
+          lastPreview = safeTruncate(stripInlineAttachmentMarkdown(src.text).replace(/\s+/g, ' '), 140);
         } else {
-          lastPreview = stripInlineAttachmentMarkdown(src.text).slice(0, 140);
+          lastPreview = safeTruncate(stripInlineAttachmentMarkdown(src.text), 140);
         }
         state.cachedPreviewSource = src;
         state.cachedPreviewValue = lastPreview;
@@ -3119,7 +3120,7 @@ export class BrainScanner {
         .filter((s) => s !== 'command' && !s.startsWith('*.command'));
       if (cleaned.length > 0) {
         cleaned.sort((a, b) => b.length - a.length);
-        return cleaned[0].slice(0, 180);
+        return safeTruncate(cleaned[0], 180);
       }
     } catch {
       // Ignore malformed blob
@@ -3468,7 +3469,7 @@ export class BrainScanner {
       stepId,
       prompt: expectedPrompt,
       questionsSig: expectedSig,
-      answerPreview: String(answerText || '').trim().slice(0, 240),
+      answerPreview: safeTruncate(String(answerText || '').trim(), 240),
       answeredAtMs: Date.now(),
     });
   }
@@ -3925,7 +3926,7 @@ export class BrainScanner {
       ...parsed,
       items: [...parsed.items, errorItem],
       activeFocus: null,
-      lastPreview: stripInlineAttachmentMarkdown(errText).slice(0, 140),
+      lastPreview: safeTruncate(stripInlineAttachmentMarkdown(errText), 140),
       lastAssistantReplyMs,
       lastAssistantStepIndex: advancesCursor ? err.stepIdx : parsed.lastAssistantStepIndex,
       lastAssistantReplySig: advancesCursor
@@ -4064,7 +4065,7 @@ export class BrainScanner {
 
   resolveTitle({ convId, parsed, dbEntry, savedMeta, meta }) {
     const autoTitle = parsed.firstUserText
-      ? parsed.firstUserText.replace(/\s+/g, ' ').slice(0, 48)
+      ? safeTruncate(parsed.firstUserText.replace(/\s+/g, ' '), 48)
       : `会话 ${convId.slice(0, 8)}`;
 
     // Desktop Antigravity (`annotations/*.pbtxt` + `conversation_summaries.db`) is always
@@ -4888,7 +4889,7 @@ export class BrainScanner {
       if (latestPending && latestPending.sentAt > updatedMs) {
         updatedMs = latestPending.sentAt;
         if (latestPending.text) {
-          effectivePreview = stripInlineAttachmentMarkdown(latestPending.text).replace(/\s+/g, ' ').slice(0, 140);
+          effectivePreview = safeTruncate(stripInlineAttachmentMarkdown(latestPending.text).replace(/\s+/g, ' '), 140);
         }
       }
       if (runStatus.state === 'running' && hook && hook.activity !== 'idle' && nowScanMs - hook.updatedAt < 90_000) {

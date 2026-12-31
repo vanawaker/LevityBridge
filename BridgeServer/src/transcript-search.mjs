@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { sanitizeAssistantLeakedTail } from './brain-scanner.mjs';
 import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
+import { safeSliceEnd, safeSliceStart, safeTruncate } from './unicode-safe.mjs';
 
 const SAFE_CONV_RE = /^[0-9a-zA-Z_-]{6,64}$/;
 const MAX_QUERY_LENGTH = 160;
@@ -15,28 +16,8 @@ const MAX_TERMS = 8;
 const MAX_GLOBAL_CONVERSATIONS = 80;
 const MAX_SINGLE_CONV_HITS = 200;
 
-function isHighSurrogate(code) {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code) {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-function safeSliceStart(str, idx) {
-  if (idx <= 0) return 0;
-  if (idx >= str.length) return str.length;
-  return isLowSurrogate(str.charCodeAt(idx)) ? idx + 1 : idx;
-}
-
-function safeSliceEnd(str, idx) {
-  if (idx <= 0) return 0;
-  if (idx >= str.length) return str.length;
-  return isHighSurrogate(str.charCodeAt(idx - 1)) ? idx - 1 : idx;
-}
-
 export function tokenizeSearchQuery(rawQuery) {
-  const trimmed = String(rawQuery || '').trim().slice(0, MAX_QUERY_LENGTH);
+  const trimmed = safeTruncate(String(rawQuery || '').trim(), MAX_QUERY_LENGTH);
   if (!trimmed) return [];
   const seen = new Set();
   const terms = [];
@@ -105,7 +86,7 @@ export function findUTF16MatchRanges(text, terms) {
 
 export function extractSnippetWithRanges(plainText, terms, { maxChars = 124, leadingContext = 32 } = {}) {
   if (!plainText || !terms.length) {
-    return { snippet: String(plainText || '').slice(0, maxChars), matchRanges: [] };
+    return { snippet: safeTruncate(plainText || '', maxChars), matchRanges: [] };
   }
   const lower = plainText.toLowerCase();
   let firstIdx = -1;
@@ -305,7 +286,7 @@ export class TranscriptSearchIndex {
     if (!SAFE_CONV_RE.test(convId)) {
       return { error: '无效的会话 ID', statusCode: 400 };
     }
-    const trimmed = String(query || '').trim().slice(0, MAX_QUERY_LENGTH);
+    const trimmed = safeTruncate(String(query || '').trim(), MAX_QUERY_LENGTH);
     const terms = tokenizeSearchQuery(trimmed);
     if (terms.length === 0) {
       return { query: '', conversationId: convId, terms: [], totalHits: 0, hits: [] };
@@ -327,7 +308,7 @@ export class TranscriptSearchIndex {
   }
 
   async searchAll({ query, scope = 'all', limit = 40, hitsPerConversation = 3 } = {}) {
-    const trimmed = String(query || '').trim().slice(0, MAX_QUERY_LENGTH);
+    const trimmed = safeTruncate(String(query || '').trim(), MAX_QUERY_LENGTH);
     const terms = tokenizeSearchQuery(trimmed);
     const normalizedScope = scope === 'active' || scope === 'archived' ? scope : 'all';
     if (terms.length === 0) {

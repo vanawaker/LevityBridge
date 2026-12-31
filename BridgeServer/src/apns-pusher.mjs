@@ -6,6 +6,7 @@ import { createHash, sign as cryptoSign } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import http2 from 'node:http2';
 import { stripInlineAttachmentMarkdown } from './inline-attachments.mjs';
+import { safeJsonStringify, safeTruncate } from './unicode-safe.mjs';
 
 const PRESENCE_LEASE_MS = 45_000;
 const JWT_TTL_SEC = 50 * 60;
@@ -250,7 +251,7 @@ export class ApnsPusher {
       const resp = await fetch(this.relayUrl, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
+        body: safeJsonStringify({
           token,
           environment: environment === 'sandbox' ? 'sandbox' : 'production',
           collapseId,
@@ -362,7 +363,7 @@ export class ApnsPusher {
         finish({ sent: false, permanent: false, reason: err?.message || 'request_error' });
       });
 
-      req.end(JSON.stringify(payload));
+      req.end(safeJsonStringify(payload));
       setTimeout(() => {
         finish({ sent: false, permanent: false, reason: 'timeout' });
       }, 10_000).unref?.();
@@ -408,11 +409,11 @@ export class ApnsPusher {
     }
 
     const alert = {
-      title: stripInlineAttachmentMarkdown(title || 'Levity').slice(0, 80),
-      body: stripInlineAttachmentMarkdown(body || 'Session updated').replace(/\s+/g, ' ').trim().slice(0, 180),
+      title: safeTruncate(stripInlineAttachmentMarkdown(title || 'Levity'), 80),
+      body: safeTruncate(stripInlineAttachmentMarkdown(body || 'Session updated').replace(/\s+/g, ' ').trim(), 180),
     };
     if (subtitle) {
-      alert.subtitle = stripInlineAttachmentMarkdown(subtitle).slice(0, 60);
+      alert.subtitle = safeTruncate(stripInlineAttachmentMarkdown(subtitle), 60);
     }
 
     const aps = {

@@ -8,6 +8,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, re
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isValidApnsToken } from './apns-pusher.mjs';
+import { safeTruncate } from './unicode-safe.mjs';
 
 function isValidAuthRecord(rec) {
   return Boolean(
@@ -463,7 +464,7 @@ export class MetaStore {
   }
 
   setConversationTitle(convId, title) {
-    const clean = String(title || '').trim().slice(0, 80);
+    const clean = safeTruncate(String(title || '').trim(), 80);
     if (!clean) return null;
     const nowMs = Date.now();
     this.conversations[convId] = {
@@ -565,7 +566,7 @@ export class MetaStore {
     const nowMs = Date.now();
     this.conversations[convId] = {
       ...(this.conversations[convId] || {}),
-      ...(title ? { title: String(title).trim().slice(0, 80), titleUpdatedAtMs: nowMs } : {}),
+      ...(title ? { title: safeTruncate(String(title).trim(), 80), titleUpdatedAtMs: nowMs } : {}),
       ...(workspacePath ? { workspacePath } : {}),
       ...(model && model !== 'inherit' && model !== 'default' ? { desiredModel: model, modelUpdatedAtMs: nowMs } : {}),
       ...(mode && ['agent', 'plan', 'boost', 'goal'].includes(mode) ? { sessionMode: mode } : {}),

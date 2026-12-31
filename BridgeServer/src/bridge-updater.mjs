@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { safeTruncate } from './unicode-safe.mjs';
 
 const defaultRepoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const defaultFeed = 'https://api.github.com/repos/vanawaker/LevityBridge/releases/latest';
@@ -9,13 +10,13 @@ const coreFiles = [
   'sidecar-entry.mjs', 'bridge-server.mjs', 'brain-scanner.mjs', 'agent-controller.mjs',
   'bridge-updater.mjs', 'apns-pusher.mjs', 'meta-store.mjs', 'inline-attachments.mjs',
   'conversation-service.mjs', 'transcript-search.mjs', 'quota-monitor.mjs', 'model-catalog.mjs',
-  'workspace-paths.mjs', 'image-dimensions.mjs', 'resource-resolver.mjs',
+  'workspace-paths.mjs', 'image-dimensions.mjs', 'resource-resolver.mjs', 'unicode-safe.mjs',
 ];
 const importableModules = [
   'bridge-server.mjs', 'brain-scanner.mjs', 'agent-controller.mjs', 'bridge-updater.mjs',
   'apns-pusher.mjs', 'meta-store.mjs', 'inline-attachments.mjs',
   'conversation-service.mjs', 'transcript-search.mjs', 'quota-monitor.mjs', 'model-catalog.mjs',
-  'workspace-paths.mjs', 'image-dimensions.mjs', 'resource-resolver.mjs',
+  'workspace-paths.mjs', 'image-dimensions.mjs', 'resource-resolver.mjs', 'unicode-safe.mjs',
 ];
 
 const TRUSTED_ORIGIN_RE = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)vanawaker\/LevityBridge(?:\.git)?\/?$/i;
@@ -429,7 +430,7 @@ export class BridgeUpdater {
         }
       }
     } catch (verifyErr) {
-      const verifyDetail = String(verifyErr?.stderr || verifyErr?.message || verifyErr || 'verification_error').trim().slice(0, 300);
+      const verifyDetail = safeTruncate(String(verifyErr?.stderr || verifyErr?.message || verifyErr || 'verification_error').trim(), 300);
       console.error('[LevityBridge] Post-merge verification failed during self-update:', verifyDetail);
       try {
         const afterMerge = await this.inspectEnvironment();
@@ -440,7 +441,7 @@ export class BridgeUpdater {
         // --keep restores the previous tree and refuses to discard concurrent local edits.
         await this.#git(['reset', '--keep', previousHead]);
       } catch (rollbackErr) {
-        const rollbackDetail = String(rollbackErr?.message || rollbackErr || 'rollback_error').trim().slice(0, 300);
+        const rollbackDetail = safeTruncate(String(rollbackErr?.message || rollbackErr || 'rollback_error').trim(), 300);
         console.error('[LevityBridge] Automatic checkout rollback failed after verification failure:', rollbackDetail);
         return failure(
           'rollback_failed',
@@ -461,7 +462,7 @@ export class BridgeUpdater {
           'plugin.json', 'hooks.json', 'sidecars/', installer]);
         if (changed) await this.#run(process.execPath, [installer], 10_000);
       } catch (installErr) {
-        const installDetail = String(installErr?.stderr || installErr?.message || installErr || 'installer_error').trim().slice(0, 300);
+        const installDetail = safeTruncate(String(installErr?.stderr || installErr?.message || installErr || 'installer_error').trim(), 300);
         console.error('[LevityBridge] Plugin installer failed during self-update:', installDetail);
         try {
           const afterInstallFail = await this.inspectEnvironment();
@@ -471,7 +472,7 @@ export class BridgeUpdater {
           }
           await this.#git(['reset', '--keep', previousHead]);
         } catch (rollbackErr) {
-          const rollbackDetail = String(rollbackErr?.message || rollbackErr || 'rollback_error').trim().slice(0, 300);
+          const rollbackDetail = safeTruncate(String(rollbackErr?.message || rollbackErr || 'rollback_error').trim(), 300);
           console.error('[LevityBridge] Automatic checkout rollback failed after installer failure:', rollbackDetail);
           return failure(
             'rollback_failed',
